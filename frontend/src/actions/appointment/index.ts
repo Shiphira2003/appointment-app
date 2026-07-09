@@ -1,19 +1,56 @@
 "use server";
 
-const backendUrl = process.env.BACKEND_API_URL || "http://localhost:5050";
+const backendUrl = process.env.NEXT_PUBLIC_BACKEND_API_URL || "http://localhost:5050";
 
 /**
  * Fetches a domain by its slug (name).
- * TODO: Implement a `GET /api/domains?slug=:slug` endpoint in the backend.
- */
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+*/
 export const onGetDomainBySlug = async (slug: string) => {
   try {
-    // Placeholder for backend implementation
-    console.warn("onGetDomainBySlug is using a placeholder. Backend endpoint needed.");
-    // const response = await fetch(`${backendUrl}/api/domains?slug=${slug}`);
-    // if (!response.ok) throw new Error("Failed to fetch domain");
-    // return response.json();
-    return null; // temporary
+    const response = await fetch(`${backendUrl}/api/domains?slug=${slug}`);
+    if (response.status === 404) {
+      console.log(`Domain with slug "${slug}" not found.`);
+      return null;
+    }
+    if (!response.ok) {
+      throw new Error("Failed to fetch domain data");
+    }
+    const data = await response.json();
+    return data.domain;
   } catch (error) {
     console.error("Error fetching domain by slug:", error);
     return null;
@@ -22,20 +59,24 @@ export const onGetDomainBySlug = async (slug: string) => {
 
 /**
  * Registers a customer for a specific domain portal. Finds or creates a customer record.
- * TODO: Implement a `POST /api/customers/register` endpoint in the backend.
+he system should always communucate * This now calls the backend's `POST /api/customers/register` endpoint.
  */
-export const onRegisterPortalCustomer = async (domainId: string, email: string) => {
+export const onRegisterPortalCustomer = async (
+  domainId: string,
+  email: string,
+  clerkId?: string
+) => {
   try {
-    // Placeholder for backend implementation
-    console.warn("onRegisterPortalCustomer is using a placeholder. Backend endpoint needed.");
-    // const response = await fetch(`${backendUrl}/api/customers/register`, {
-    //   method: 'POST',
-    //   headers: { 'Content-Type': 'application/json' },
-    //   body: JSON.stringify({ domainId, email }),
-    // });
-    // if (!response.ok) throw new Error("Failed to register customer");
-    // return response.json();
-    return null; // temporary
+    const response = await fetch(`${backendUrl}/api/customers/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ domainId, email, clerkId }),
+    });
+    if (!response.ok) {
+      throw new Error("Failed to register customer");
+    }
+    const data = await response.json();
+    return data.customer;
   } catch (error) {
     console.error("Error registering portal customer:", error);
     return null;

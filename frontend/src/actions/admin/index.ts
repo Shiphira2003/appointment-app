@@ -1,120 +1,81 @@
 "use server";
 
-import { client } from "@/lib/prisma";
-import { currentUser } from "@clerk/nextjs";
-import { headers } from "next/headers";
+import { clerkClient } from "@clerk/nextjs/server";
+import { auth } from "@clerk/nextjs/server";
+import { getAuthToken } from "@/lib/get-auth-token";
 
 // Guard helper — ensures only admins can run admin actions
 async function requireAdmin() {
-  await headers();
-  const user = await currentUser();
-  if (!user) throw new Error("Unauthenticated");
-  const meta = user.publicMetadata as { role?: string };
+  const { sessionClaims } = auth();
+  if (!sessionClaims) throw new Error("Unauthenticated");
+  const meta = sessionClaims.publicMetadata as { role?: string };
   if (meta?.role !== "admin") throw new Error("Forbidden: admin only");
-  return user;
+  return sessionClaims;
 }
+const backendUrl = process.env.NEXT_PUBLIC_BACKEND_API_URL || "http://localhost:5050";
 
-export const getAdminStats = async () => {
-  await requireAdmin();
-  const [totalUsers, totalDomains, totalCustomers, totalAppointments, todayAppointments] =
-    await Promise.all([
-      client.user.count(),
-      client.domain.count(),
-      client.customer.count(),
-      client.appointment.count(),
-      client.appointment.count({
-        where: {
-          scheduledAt: {
-            gte: new Date(new Date().setHours(0, 0, 0, 0)),
-            lte: new Date(new Date().setHours(23, 59, 59, 999)),
-          },
-        },
-      }),
-    ]);
-
-  return { totalUsers, totalDomains, totalCustomers, totalAppointments, todayAppointments };
-};
-
-export const getAllUsers = async (page = 1, limit = 20) => {
-  await requireAdmin();
-  const skip = (page - 1) * limit;
-
-  const [users, total] = await Promise.all([
-    client.user.findMany({
-      skip,
-      take: limit,
-      orderBy: { createdAt: "desc" },
-      select: {
-        id: true,
-        fullname: true,
-        clerkId: true,
-        type: true,
-        createdAt: true,
-        subscription: { select: { plan: true, credits: true } },
-        _count: { select: { domains: true } },
-      },
-    }),
-    client.user.count(),
-  ]);
-
-  return { users, total, page, pages: Math.ceil(total / limit) };
-};
-
-export const getAllAppointments = async (page = 1, limit = 30) => {
-  await requireAdmin();
-  const skip = (page - 1) * limit;
-
-  const [appointments, total] = await Promise.all([
-    client.appointment.findMany({
-      skip,
-      take: limit,
-      orderBy: { scheduledAt: "desc" },
-      select: {
-        id: true,
-        scheduledAt: true,
-        status: true,
-        durationMins: true,
-        notes: true,
-        Customer: { select: { email: true } },
-        Domain: { select: { name: true } },
-        Service: { select: { name: true } },
-        StaffMember: { select: { name: true } },
-      },
-    }),
-    client.appointment.count(),
-  ]);
-
-  return { appointments, total, page, pages: Math.ceil(total / limit) };
-};
-
+/**
+ * Promotes a user to ADMIN. This is a server action that calls the backend API.
+ */
 export const promoteToAdmin = async (clerkId: string) => {
-  await requireAdmin();
-  await client.user.update({
-    where: { clerkId },
-    data: { type: "ADMIN" },
-  });
-  return { status: 200, message: "User promoted to admin" };
+  try {
+    await requireAdmin();
+    const token = await getAuthToken();
+    const response = await fetch(`${backendUrl}/api/admin/users/${clerkId}/promote`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const errorBody = await response.json();
+      throw new Error(errorBody.error || "Failed to promote user");
+    }
+    return { status: 200, message: "User promoted to admin" };
+  } catch (error: any) {
+    return { status: 500, message: error.message };
+  }
 };
 
+/**
+ * Generates a one-time impersonation token for a user.
+ * Only callable by an admin.
+ */
+export const impersonateUser = async (clerkId: string) => {
+  try {
+    const adminSession = await requireAdmin();
+
+    // Create the impersonation token
+    const { token } = await clerkClient.users.createImpersonationToken(clerkId, {
+      userId: adminSession.userId, // The admin's user ID
+      expiresInSeconds: 60, // The token is short-lived for security
+    });
+
+    return { success: true, token };
+  } catch (error: any) {
+    console.error("Impersonation failed:", error.message);
+    return {
+      success: false,
+      message: error.message || "Failed to create impersonation token.",
+    };
+  }
+};
+
+/**
+ * Demotes an ADMIN back to an owner.
+ */
 export const demoteFromAdmin = async (clerkId: string) => {
-  await requireAdmin();
-  await client.user.update({
-    where: { clerkId },
-    data: { type: "owner" },
-  });
-  return { status: 200, message: "Admin demoted to regular user" };
-};
-
-export const getAllDomains = async () => {
-  await requireAdmin();
-  return client.domain.findMany({
-    orderBy: { name: "asc" },
-    select: {
-      id: true,
-      name: true,
-      icon: true,
-      User: { select: { fullname: true } },
-      _count: { select: { customer: true, appointments: true } },
-    },
-  });
+  try {
+    await requireAdmin();
+    const token = await getAuthToken();
+    const response = await fetch(`${backendUrl}/api/admin/users/${clerkId}/demote`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const errorBody = await response.json();
+      throw new Error(errorBody.error || "Failed to demote user");
+    }
+    return { status: 200, message: "Admin demoted to regular user" };
+  } catch (error: any) {
+    return { status: 500, message: error.message };
+  }
 };

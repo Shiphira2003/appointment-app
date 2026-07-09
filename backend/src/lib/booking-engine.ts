@@ -110,7 +110,7 @@ export function generateSlots(
   const dayBase = new Date(date);
   dayBase.setHours(0, 0, 0, 0);
 
-  const openMs  = (openH  * 60 + openM)  * 60_000;
+  const openMs = (openH * 60 + openM) * 60_000;
   const closeMs = (closeH * 60 + closeM) * 60_000;
 
   const slots: TimeInterval[] = [];
@@ -118,7 +118,7 @@ export function generateSlots(
 
   while (cursor + serviceDurationMins * 60_000 <= closeMs) {
     const start = new Date(dayBase.getTime() + cursor);
-    const end   = new Date(start.getTime() + serviceDurationMins * 60_000);
+    const end = new Date(start.getTime() + serviceDurationMins * 60_000);
     slots.push({ start, end });
     cursor += slotIntervalMins * 60_000;
   }
@@ -166,13 +166,13 @@ export function filterAvailableSlots(
  *   CANCELLED   → (terminal — no transitions)
  *   NO_SHOW     → (terminal — no transitions)
  */
-const ALLOWED_TRANSITIONS: Record<AppointmentStatus, AppointmentStatus[]> = {
-  SCHEDULED:   ["CONFIRMED", "CANCELLED", "NO_SHOW"],
-  CONFIRMED:   ["RESCHEDULED", "CANCELLED", "COMPLETED", "NO_SHOW"],
+const ALLOWED_TRANSITIONS: { [K in AppointmentStatus]: AppointmentStatus[] } = {
+  SCHEDULED: ["CONFIRMED", "CANCELLED", "NO_SHOW"],
+  CONFIRMED: ["RESCHEDULED", "CANCELLED", "COMPLETED", "NO_SHOW"],
   RESCHEDULED: ["CONFIRMED", "CANCELLED", "NO_SHOW"],
-  COMPLETED:   [],
-  CANCELLED:   [],
-  NO_SHOW:     [],
+  COMPLETED: [],
+  CANCELLED: [],
+  NO_SHOW: [],
 };
 
 export type StatusTransitionResult =

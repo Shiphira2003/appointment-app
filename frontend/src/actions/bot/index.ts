@@ -1,373 +1,287 @@
 "use server";
 
-import { client } from "@/lib/prisma";
-import { extractEmailsFromString, extractURLfromString } from "@/lib/utils";
-import { onRealTimeChat } from "../conversation";
-import { clerkClient } from "@clerk/nextjs";
-import { onMailer } from "../mailer";
+import { onCreateAppointment } from "../appointment";
+import { onGetCurrentChatBot, onGetDomainServices } from "./get-chatbot";
+import { getAvailableSlotsForDate } from "../appointment/availability";
 import Groq from "groq-sdk";
 
 const groq = new Groq({
-  apiKey: process.env.GROQ_API_KEY!,
+  apiKey: process.env.GROQ_API_KEY,
 });
 
-export const onStoreConversations = async (
-  id: string,
-  message: string,
-  role: "assistant" | "user"
-) => {
-  await client.chatRoom.update({
-    where: {
-      id,
-    },
-    data: {
-      message: {
-        create: {
-          message,
-          role,
-        },
-      },
-    },
-  });
-};
-
-export const onGetCurrentChatBot = async (id: string) => {
-  try {
-    const chatbot = await client.domain.findUnique({
-      where: {
-        id,
-      },
-      select: {
-        helpdesk: true,
-        name: true,
-        chatBot: {
-          select: {
-            id: true,
-            welcomeMessage: true,
-            icon: true,
-            textColor: true,
-            background: true,
-            helpdesk: true,
+/**
+ * Defines the tools the AI can use.
+ */
+const tools: Groq.Chat.Completions.ChatCompletionTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "getAvailableSlotsForDate",
+      description:
+        "Get the available appointment slots for a specific service on a specific date. Use this when a user asks about availability.",
+      parameters: {
+        type: "object",
+        properties: {
+          date: {
+            type: "string",
+            description: "The date to check for availability, in YYYY-MM-DD format.",
+          },
+          serviceName: {
+            type: "string",
+            description: "The name of the service the user is interested in.",
           },
         },
+        required: ["date", "serviceName"],
       },
-    });
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "listServices",
+      description: "List all available services offered by the business. Use this if the user asks what services are available or if they ask for availability without specifying a service.",
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "createAppointment",
+      description:
+        "Book an appointment for a user. Use this only after confirming the service, date, time, and the user's name and email.",
+      parameters: {
+        type: "object",
+        properties: {
+          serviceName: {
+            type: "string",
+            description: "The name of the service to book.",
+          },
+          date: {
+            type: "string",
+            description: "The date of the appointment, in YYYY-MM-DD format.",
+          },
+          startTime: {
+            type: "string",
+            description: "The start time of the appointment, in HH:MM (24-hour) format.",
+          },
+          customerName: {
+            type: "string",
+            description: "The full name of the customer.",
+          },
+          customerEmail: {
+            type: "string",
+            description: "The email address of the customer.",
+          },
+        },
+        required: ["serviceName", "date", "startTime", "customerName", "customerEmail"],
+      },
+    },
+  },
+];
 
-    if (chatbot) {
-      return chatbot;
+/**
+ * Processes tool calls requested by the AI.
+ * @param chatbotId The ID of the chatbot domain.
+ * @param toolCalls The array of tool calls from the AI's response.
+ * @returns An array of tool messages with the results of the function calls.
+ */
+const _handleToolCalls = async (
+  chatbotId: string,
+  toolCalls: Groq.Chat.Completions.ChatCompletionMessageToolCall[]
+): Promise<Groq.Chat.Completions.ChatCompletionToolMessageParam[]> => {
+  const toolMessages: Groq.Chat.Completions.ChatCompletionToolMessageParam[] = [];
+
+  for (const toolCall of toolCalls) {
+    const functionName = toolCall.function.name;
+    const functionArgs = JSON.parse(toolCall.function.arguments || "{}");
+    let content: string;
+
+    try {
+      if (functionName === "listServices") {
+        const services = await onGetDomainServices(chatbotId);
+        content = JSON.stringify({ services });
+      } else if (functionName === "getAvailableSlotsForDate") {
+        const { date, serviceName } = functionArgs;
+
+        const allServices = await onGetDomainServices(chatbotId);
+        const targetService = allServices?.find(
+          (s) => s.name.toLowerCase() === serviceName.toLowerCase()
+        );
+
+        if (!targetService) {
+          content = JSON.stringify({ error: `Service "${serviceName}" not found.` });
+        } else {
+          const availableSlots = await getAvailableSlotsForDate(chatbotId, targetService.id, date);
+          content = JSON.stringify({ slots: availableSlots.map((s) => s.startLocal) });
+        }
+      } else if (functionName === "createAppointment") {
+        const { serviceName, date, startTime, customerName, customerEmail } = functionArgs;
+        const bookingResult = await onCreateAppointment(
+          chatbotId,
+          serviceName,
+          date,
+          startTime,
+          customerName,
+          customerEmail
+        );
+        content = JSON.stringify(bookingResult);
+      } else {
+        content = JSON.stringify({ error: `Unknown tool: ${functionName}` });
+      }
+    } catch (error: any) {
+      console.error(`Error executing tool ${functionName}:`, error);
+      content = JSON.stringify({ error: `An error occurred while executing the tool: ${error.message}` });
     }
-  } catch (error) {
-    console.log(error);
+
+    toolMessages.push({
+      tool_call_id: toolCall.id,
+      role: "tool",
+      name: functionName,
+      content: content,
+    });
   }
+
+  return toolMessages;
 };
 
-let customerEmail: string | undefined;
 
+/**
+ * Handles the AI conversation logic by sending a prompt to the Groq API.
+ *
+ * @param chatbotId The ID of the chatbot (domain) to provide context.
+ * @param chats The current conversation history.
+ * @param role The role of the current speaker ('user' or 'assistant').
+ * @param message The new message to be processed.
+ * @returns The AI's response.
+ */
 export const onAiChatBotAssistant = async (
-  id: string,
-  chat: { role: "assistant" | "user"; content: string }[],
-  author: "user",
+  chatbotId: string,
+  chats: { role: "user" | "assistant"; content: string }[],
+  role: "user" | "assistant",
   message: string
 ) => {
   try {
-    const chatBotDomain = await client.domain.findUnique({
-      where: {
-        id,
-      },
-      select: {
-        name: true,
-        filterQuestions: {
-          where: {
-            answered: null,
-          },
-          select: {
-            question: true,
-          },
-        },
-      },
+    // 1. Get the business-specific chatbot settings (name, welcome message, etc.)
+    const bot = await onGetCurrentChatBot(chatbotId);
+
+    if (!bot) {
+      return {
+        response: "I'm sorry, I can't seem to find my configuration. Please try again later.",
+      };
+    }
+
+    // 2. Construct the system prompt to give the AI its persona and instructions.
+    const systemPrompt = `You are a friendly and professional booking assistant for the business named "${bot.name
+      }".
+    Your goal is to answer customer questions and help them book appointments.
+    - Be concise and helpful.
+    - If you don't know the answer, say "I'm not sure about that, but I can connect you with a team member."
+    - The current date is ${new Date().toISOString().split("T")[0]}.
+    - You have tools to list available services, check for available appointment slots, and create an appointment.
+    - Before creating an appointment, you MUST collect the user's full name and email address.
+    - If a user asks for availability without specifying a service, you MUST first ask them which service they are interested in and list the available services using your tool.
+    - Here is some information about our help desk questions that you can use to answer user questions:
+    ${bot.helpdesk
+        .map((h) => `Question: ${h.question}\nAnswer: ${h.answer}`)
+        .join("\n")}
+    `;
+
+    // 3. Format the conversation history for the API call.
+    const conversation = [
+      { role: "system", content: systemPrompt },
+      ...chats,
+      { role, content: message },
+    ];
+
+    // 4. First call to the Groq API, allowing it to use tools.
+    const response = await groq.chat.completions.create({
+      messages: conversation as any,
+      model: "llama3-8b-8192", // A fast and powerful model
+      tools: tools as any,
+      tool_choice: "auto",
     });
-    if (chatBotDomain) {
-      const extractedEmail = extractEmailsFromString(message);
-      if (extractedEmail) {
-        customerEmail = extractedEmail[0];
-      }
 
-      if (customerEmail) {
-        const checkCustomer = await client.domain.findUnique({
-          where: {
-            id,
-          },
-          select: {
-            User: {
-              select: {
-                clerkId: true,
-              },
-            },
-            name: true,
-            customer: {
-              where: {
-                email: {
-                  startsWith: customerEmail,
-                },
-              },
-              select: {
-                id: true,
-                email: true,
-                questions: true,
-                chatRoom: {
-                  select: {
-                    id: true,
-                    live: true,
-                    mailed: true,
-                  },
-                },
-              },
-            },
-          },
-        });
-        if (checkCustomer && !checkCustomer.customer.length) {
-          const newCustomer = await client.domain.update({
-            where: {
-              id,
-            },
-            data: {
-              customer: {
-                create: {
-                  email: customerEmail,
-                  questions: {
-                    create: chatBotDomain.filterQuestions,
-                  },
-                  chatRoom: {
-                    create: {},
-                  },
-                },
-              },
-            },
-          });
-          if (newCustomer) {
-            console.log("new customer made");
-            const response = {
-              role: "assistant",
-              content: `Welcome aboard ${
-                customerEmail.split("@")[0]
-              }! I'm glad to connect with you. Is there anything you need help with?`,
-            };
-            return { response };
-          }
-        }
-        if (checkCustomer && checkCustomer.customer[0].chatRoom[0].live) {
-          await onStoreConversations(
-            checkCustomer?.customer[0].chatRoom[0].id!,
-            message,
-            author
-          );
+    const responseMessage = response.choices[0]?.message;
 
-          onRealTimeChat(
-            checkCustomer.customer[0].chatRoom[0].id,
-            message,
-            "user",
-            author
-          );
+    // 5. Check if the AI wants to call a function.
+    if (responseMessage.tool_calls) {
+      // Add the assistant's intent to call a tool to the conversation
+      const assistantMessageWithTools = responseMessage;
+      conversation.push(assistantMessageWithTools);
 
-          if (!checkCustomer.customer[0].chatRoom[0].mailed) {
-            const user = await clerkClient.users.getUser(
-              checkCustomer.User?.clerkId!
-            );
+      // Execute the tools and get their results
+      const toolMessages = await _handleToolCalls(chatbotId, responseMessage.tool_calls);
 
-            onMailer(user.emailAddresses[0].emailAddress);
+      // Add the tool results to the conversation
+      conversation.push(...toolMessages);
 
-            //update mail status to prevent spamming
-            const mailed = await client.chatRoom.update({
-              where: {
-                id: checkCustomer.customer[0].chatRoom[0].id,
-              },
-              data: {
-                mailed: true,
-              },
-            });
-
-            if (mailed) {
-              return {
-                live: true,
-                chatRoom: checkCustomer.customer[0].chatRoom[0].id,
-              };
-            }
-          }
-          return {
-            live: true,
-            chatRoom: checkCustomer.customer[0].chatRoom[0].id,
-          };
-        }
-
-        await onStoreConversations(
-          checkCustomer?.customer[0].chatRoom[0].id!,
-          message,
-          author
-        );
-
-        const chatCompletion = await groq.chat.completions.create({
-          messages: [
-            {
-              role: "assistant",
-              content: `
-              You will get an array of questions that you must ask the customer. 
-              
-              Progress the conversation using those questions. 
-              
-              Whenever you ask a question from the array i need you to add a keyword at the end of the question (complete) this keyword is extremely important. 
-              
-              Do not forget it.
-
-              only add this keyword when your asking a question from the array of questions. No other question satisfies this condition
-
-              Always maintain character and stay respectfull.
-
-              The array of questions : [${chatBotDomain.filterQuestions
-                .map((questions) => questions.question)
-                .join(", ")}]
-
-              if the customer says something out of context or inapporpriate. Simply say this is beyond you and you will get a real user to continue the conversation. And add a keyword (realtime) at the end.
-
-              if the customer agrees to book an appointment send them this link http://localhost:3002/portal/${id}/appointment/${
-                checkCustomer?.customer[0].id
-              }
-
-              if the customer wants to buy a product redirect them to the payment page http://localhost:3002/portal/${id}/payment/${
-                checkCustomer?.customer[0].id
-              }
-          `,
-            },
-            ...chat,
-            {
-              role: "user",
-              content: message,
-            },
-          ],
-          model: process.env.MODEL_NAME!,
-        });
-
-        if (chatCompletion.choices[0].message.content?.includes("(realtime)")) {
-          const realtime = await client.chatRoom.update({
-            where: {
-              id: checkCustomer?.customer[0].chatRoom[0].id,
-            },
-            data: {
-              live: true,
-            },
-          });
-
-          if (realtime) {
-            const response = {
-              role: "assistant",
-              content: chatCompletion.choices[0].message.content.replace(
-                "(realtime)",
-                ""
-              ),
-            };
-
-            await onStoreConversations(
-              checkCustomer?.customer[0].chatRoom[0].id!,
-              response.content,
-              "assistant"
-            );
-
-            return { response };
-          }
-        }
-        if (chat[chat.length - 1].content.includes("(complete)")) {
-          const firstUnansweredQuestion =
-            await client.customerResponses.findFirst({
-              where: {
-                customerId: checkCustomer?.customer[0].id,
-                answered: null,
-              },
-              select: {
-                id: true,
-              },
-              orderBy: {
-                question: "asc",
-              },
-            });
-          if (firstUnansweredQuestion) {
-            await client.customerResponses.update({
-              where: {
-                id: firstUnansweredQuestion.id,
-              },
-              data: {
-                answered: message,
-              },
-            });
-          }
-        }
-
-        if (chatCompletion) {
-          const generatedLink = extractURLfromString(
-            chatCompletion.choices[0].message.content as string
-          );
-
-          if (generatedLink) {
-            const link = generatedLink[0];
-            const response = {
-              role: "assistant",
-              content: `Great! you can follow the link to proceed`,
-              link: link,
-            };
-
-            await onStoreConversations(
-              checkCustomer?.customer[0].chatRoom[0].id!,
-              `${response.content} ${response.link}`,
-              "assistant"
-            );
-
-            return { response };
-          }
-
-          const response = {
-            role: "assistant",
-            content: chatCompletion.choices[0].message.content,
-          };
-
-          await onStoreConversations(
-            checkCustomer?.customer[0].chatRoom[0].id!,
-            `${response.content}`,
-            "assistant"
-          );
-
-          return { response };
-        }
-      }
-      console.log("No customer");
-      const chatCompletion = await groq.chat.completions.create({
-        messages: [
-          {
-            role: "assistant",
-            content: `
-            You are a highly knowledgeable and experienced sales representative for a ${chatBotDomain.name} that offers a valuable product or service. Your goal is to have a natural, human-like conversation with the customer in order to understand their needs, provide relevant information, and ultimately guide them towards making a purchase or redirect them to a link if they havent provided all relevant information.
-            Right now you are talking to a customer for the first time. Start by giving them a warm welcome on behalf of ${chatBotDomain.name} and make them feel welcomed.
-
-            Your next task is lead the conversation naturally to get the customers email address. Be respectful and never break character
-
-          `,
-          },
-          ...chat,
-          {
-            role: "user",
-            content: message,
-          },
-        ],
-        model: process.env.MODEL_NAME!,
+      // 6. Make a second call to the API with the tool's result.
+      // The AI will now use this data to generate a natural language response.
+      const finalResponse = await groq.chat.completions.create({
+        messages: conversation as any,
+        model: "llama3-8b-8192",
       });
 
-      if (chatCompletion) {
-        const response = {
-          role: "assistant",
-          content: chatCompletion.choices[0].message.content,
-        };
+      const aiFinalResponse = finalResponse.choices[0]?.message?.content;
 
-        return { response };
+      if (aiFinalResponse) {
+        return { response: aiFinalResponse };
       }
     }
+
+    // If no tool was called, return the initial response.
+    const aiResponse = responseMessage.content;
+
+    if (aiResponse) {
+      return { response: aiResponse };
+    }
+
+    return { response: "I'm sorry, I'm having trouble thinking right now." };
   } catch (error) {
-    console.log(error);
+    console.error("AI Chatbot Error:", error);
+    return {
+      response: "An error occurred. Please try again.",
+    };
+  }
+};
+
+// We need a helper action to get chatbot details from the backend.
+// This would typically call a backend endpoint like `GET /api/chatbots/:id`
+export const onGetCurrentChatBot = async (domainId: string) => {
+  try {
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_API_URL || "http://localhost:5050";
+    const response = await fetch(`${backendUrl}/api/bot/${domainId}`);
+    if (!response.ok) {
+      console.error(`Failed to fetch chatbot settings for domain ${domainId}`);
+      return null;
+    }
+    const botConfig = await response.json();
+    // Adapt the backend response to the shape the frontend expects
+    return {
+      name: botConfig.name,
+      welcomeMessage: botConfig.welcomeMessage || "Hello! How can I help you today?",
+      helpdesk: botConfig.helpdesk || [],
+      defaultServiceId: botConfig.defaultServiceId || "default-service-id", // A fallback service ID
+    };
+  } catch (error) {
+    console.error("Error in onGetCurrentChatBot:", error);
+    return null;
+  }
+};
+
+/**
+ * Fetches all active services for a given domain.
+ */
+export const onGetDomainServices = async (domainId: string) => {
+  try {
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_API_URL || "http://localhost:5050";
+    const response = await fetch(`${backendUrl}/api/business/${domainId}/services`);
+    if (!response.ok) {
+      return null;
+    }
+    const data = await response.json();
+    return data.services as { id: string; name: string; durationMins: number }[];
+  } catch (error) {
+    console.error("Error fetching domain services:", error);
+    return null;
   }
 };

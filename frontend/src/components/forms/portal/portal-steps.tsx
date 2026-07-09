@@ -20,22 +20,20 @@ type Props = {
   onBack(): void;
   onSlot(slot: string): void;
   slot?: string;
-  loading: boolean;
-  bookings?:
-    | {
-        date: Date;
-        slot: string;
-      }[]
-    | undefined;
   products?:
-    | {
-        name: string;
-        image: string;
-        price: number;
-      }[]
-    | undefined;
+  | {
+    name: string;
+    image: string;
+    price: number;
+  }[]
+  | undefined;
+  loading: boolean;
   amount?: number;
   stripeId?: string;
+  domainId: string;
+  serviceId: string;
+  serviceName?: string;
+  serviceDescription?: string;
 };
 
 const PortalSteps = ({
@@ -52,9 +50,12 @@ const PortalSteps = ({
   loading,
   slot,
   products,
-  bookings,
   amount,
   stripeId,
+  domainId,
+  serviceId,
+  serviceName,
+  serviceDescription,
 }: Props) => {
   if (step == 1) {
     return (
@@ -71,13 +72,16 @@ const PortalSteps = ({
     return (
       <BookAppointmentDate
         date={date}
-        bookings={bookings}
         currentSlot={slot}
         register={register}
         onBack={onBack}
         onBooking={onBooking}
         onSlot={onSlot}
         loading={loading}
+        domainId={domainId}
+        serviceId={serviceId}
+        serviceName={serviceName}
+        serviceDescription={serviceDescription}
       />
     );
   }

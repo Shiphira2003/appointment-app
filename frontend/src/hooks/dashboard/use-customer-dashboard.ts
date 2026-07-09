@@ -1,6 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
-const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
+const BACKEND_URL = process.env.NEXT_PUBLIC_BACKEND_API_URL || "http://localhost:5050";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -82,6 +83,10 @@ export const useCancelAppointment = () => {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["my-appointments"] });
+      toast.success("Appointment cancelled successfully!");
+    },
+    onError: (error) => {
+      toast.error(error.message || "Failed to cancel appointment.");
     },
   });
 };
@@ -106,6 +111,10 @@ export const useRescheduleAppointment = () => {
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["my-appointments"] });
+      toast.success("Appointment rescheduled successfully!");
+    },
+    onError: (error) => {
+      toast.error(error.message || "Failed to reschedule appointment.");
     },
   });
 };

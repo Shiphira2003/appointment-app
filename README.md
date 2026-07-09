@@ -58,9 +58,10 @@ To access `/admin`, your user account must have both:
 To promote your first account:
 1. Open the Clerk Dashboard -> Go to Users -> Click your account.
 2. Scroll to **Public Metadata** and set it to `{"role": "admin"}`.
-3. Run the admin promotion script in the frontend directory:
+3. Run the admin promotion script in the backend directory:
    ```bash
-   node scripts/make-admin.js
+   cd backend
+   node scripts/make-admin.js <your-clerk-id>
    ```
 
 ---
@@ -68,66 +69,8 @@ To promote your first account:
 ## Tech Stack
 
 - Next.js 15
-- React 19
 - Clerk authentication
-- Prisma ORM & Drizzle ORM
+- Drizzle ORM
 - PostgreSQL / Neon
 - Stripe
 - Tailwind CSS
-
-## Setup
-
-1. Install dependencies.
-
-```bash
-pnpm install
-```
-
-2. Create a `.env` file and add the required values.
-
-```env
-DATABASE_URL="postgresql://USER:PASSWORD@HOST/DB?sslmode=require"
-NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=""
-CLERK_SECRET_KEY=""
-STRIPE_SECRET=""
-NODE_MAILER_EMAIL=""
-NODE_MAILER_GMAIL_APP_PASSWORD=""
-```
-
-3. Run the app.
-
-```bash
-pnpm dev
-```
-
-4. Open [http://localhost:3000](http://localhost:3000).
-
-## Prisma and Neon
-
-The app uses Prisma with PostgreSQL, so it can connect to a Neon serverless database through `DATABASE_URL`.
-
-To create the schema in Neon:
-
-```bash
-pnpm prisma generate
-pnpm prisma migrate dev --name init
-```
-
-For production deployments, use:
-
-```bash
-pnpm prisma migrate deploy
-```
-
-## What The Database Covers
-
-The Prisma schema includes models for:
-
-- Users and business domains
-- Customers and customer history
-- Services and staff members
-- Weekly staff availability
-- Appointments and appointment status history
-- Appointment reminders
-- Billing and subscriptions
-

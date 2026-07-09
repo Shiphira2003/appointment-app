@@ -3,7 +3,7 @@ import React from "react";
 type Props = {};
 
 const SettingsIcon = (props: Props) => {
-  return (
+  return null;
     <svg
       width="24"
       height="24"

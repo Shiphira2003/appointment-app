@@ -1,5 +1,6 @@
 // import { onGetBlogPosts } from '@/actions/landing'
 import NavBar from "@/components/navbar";
+import { Chatbot } from "@/components/chatbot";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -254,6 +255,8 @@ export default async function Home() {
           </div>
         </div>
       </section>
+      {/* This adds the floating chatbot trigger */}
+      <Chatbot />
     </main>
   );
 }

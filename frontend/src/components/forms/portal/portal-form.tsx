@@ -14,19 +14,13 @@ type PortalFormProps = {
   customerId: string;
   domainid: string;
   email: string;
-  bookings?:
-    | {
-        date: Date;
-        slot: string;
-      }[]
-    | undefined;
   products?:
-    | {
-        name: string;
-        image: string;
-        price: number;
-      }[]
-    | undefined;
+  | {
+    name: string;
+    image: string;
+    price: number;
+  }[]
+  | undefined;
   amount?: number;
   stripeId?: string;
 };
@@ -36,7 +30,6 @@ const PortalForm = ({
   type,
   customerId,
   domainid,
-  bookings,
   products,
   email,
   amount,
@@ -70,7 +63,6 @@ const PortalForm = ({
       <PortalSteps
         loading={loading}
         slot={selectedSlot}
-        bookings={bookings}
         onSlot={onSelectedTimeSlot}
         date={date}
         onBooking={setDate}

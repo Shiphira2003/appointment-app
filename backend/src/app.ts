@@ -1,5 +1,6 @@
 import cors from "cors";
 import express from "express";
+import { ClerkExpressWithAuth } from "@clerk/clerk-sdk-node";
 import { db } from "./db";
 import {
   appointments,
@@ -12,7 +13,7 @@ import {
   customers,
   appointmentHistory,
 } from "./db/schema";
-import { and, eq, gte, lte, count, sql, desc } from "drizzle-orm";
+import { and, eq, gte, lte, count, sql, desc, ilike, inArray } from "drizzle-orm";
 import {
   generateSlots,
   filterAvailableSlots,
@@ -37,8 +38,6 @@ app.get("/health", (_req, res) => {
   res.json({ status: "ok", service: "nexsched-backend" });
 });
 
-const ACTIVE_BOOKING_STATUSES = sql`('SCHEDULED','CONFIRMED','RESCHEDULED')`;
-
 async function findOverlapsInDb(
   tx: any,
   domainId: string,
@@ -47,9 +46,10 @@ async function findOverlapsInDb(
   end: Date,
   bufferMins: number
 ): Promise<TimeInterval[]> {
+  const activeStatuses: AppointmentStatus[] = ["SCHEDULED", "CONFIRMED", "RESCHEDULED"];
   const conditions = [
     eq(appointments.domainId, domainId),
-    sql`${appointments.status} IN ${ACTIVE_BOOKING_STATUSES}`,
+    inArray(appointments.status, activeStatuses),
     sql`${appointments.scheduledAt} < ${end}`,
     sql`${appointments.scheduledAt} + (${appointments.durationMins} + ${bufferMins}) * interval '1 minute' > ${start}`,
   ];
@@ -79,16 +79,6 @@ async function findOverlapsInDb(
     };
   });
 }
-
-app.get("/api/appointments", async (_req, res) => {
-  try {
-    const rows = await db.select().from(appointments).limit(20);
-    res.json({ items: rows });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Unable to load appointments" });
-  }
-});
 
 // Business Onboarding Wizard Endpoint
 app.post("/api/business", async (req, res) => {
@@ -214,6 +204,77 @@ app.post("/api/business", async (req, res) => {
   }
 });
 
+/**
+ * GET /api/domains
+ * Fetches a domain by its slug (name).
+ * Query params: slug (string)
+ */
+app.get("/api/domains", async (req, res) => {
+  const { slug } = req.query;
+
+  if (!slug || typeof slug !== "string") {
+    return res.status(400).json({ error: "slug query parameter is required" });
+  }
+
+  try {
+    const [domain] = await db
+      .select({
+        id: domains.id,
+        name: domains.name,
+        icon: domains.icon,
+      })
+      .from(domains)
+      .where(ilike(domains.name, `%${slug}%`))
+      .limit(1);
+
+    if (!domain) return res.status(404).json({ error: "Domain not found" });
+    res.json({ domain });
+  } catch (error) {
+    console.error("Domain fetch by slug error:", error);
+    res.status(500).json({ error: "Failed to fetch domain" });
+  }
+});
+
+/**
+ * POST /api/customers/register
+ * Finds a customer by email for a domain, or creates them if they don't exist.
+ * Body: { domainId: string, email: string, clerkId?: string }
+ */
+app.post("/api/customers/register", async (req, res) => {
+  const { domainId, email, clerkId } = req.body;
+
+  if (!domainId || !email) {
+    return res.status(400).json({ error: "domainId and email are required" });
+  }
+
+  try {
+    // Find or create logic (upsert)
+    let [customer] = await db
+      .select()
+      .from(customers)
+      .where(and(eq(customers.domainId, domainId), eq(customers.email, email)))
+      .limit(1);
+
+    if (customer) {
+      return res.json({ customer, created: false });
+    }
+
+    [customer] = await db
+      .insert(customers)
+      .values({
+        domainId,
+        email,
+        clerkId: clerkId || null,
+      })
+      .returning();
+
+    res.status(201).json({ customer, created: true });
+  } catch (error) {
+    console.error("Customer registration error:", error);
+    res.status(500).json({ error: "Failed to register customer" });
+  }
+});
+
 // Dynamic Availability Calculation Endpoint
 app.get("/api/availability", async (req, res) => {
   const { domainId, date, staffId, serviceId } = req.query;
@@ -303,7 +364,7 @@ app.get("/api/availability", async (req, res) => {
       );
 
       const availableIntervals = filterAvailableSlots(candidateSlots, bookedIntervals);
-      const formattedSlots = formatSlots(availableIntervals);
+      const formattedSlots = formatSlots(availableIntervals, settings?.timezone);
       for (const slot of formattedSlots) {
         slotsByStart.set(slot.start, slot);
       }
@@ -319,6 +380,10 @@ app.get("/api/availability", async (req, res) => {
     res.status(500).json({ error: "Failed to calculate availability slots" });
   }
 });
+
+// Use Clerk authentication middleware for all routes below this line.
+app.use(ClerkExpressWithAuth());
+
 
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -350,8 +415,8 @@ app.get("/api/dashboard/owner/:clerkId", async (req, res) => {
 
     const now = new Date();
     const todayStart = new Date(now); todayStart.setHours(0, 0, 0, 0);
-    const todayEnd   = new Date(now); todayEnd.setHours(23, 59, 59, 999);
-    const weekEnd    = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const todayEnd = new Date(now); todayEnd.setHours(23, 59, 59, 999);
+    const weekEnd = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
     // Build counts for each domain and aggregate
     let todayTotal = 0, pendingTotal = 0, cancellationsTotal = 0;
@@ -464,11 +529,7 @@ app.get("/api/dashboard/customer/:clerkId", async (req, res) => {
       .leftJoin(services, eq(appointments.serviceId, services.id))
       .leftJoin(staffMembers, eq(appointments.staffId, staffMembers.id))
       .leftJoin(domains, eq(appointments.domainId, domains.id))
-      .where(
-        sql`${appointments.customerId} = ANY(ARRAY[${sql.raw(customerIds.map(() => '?').join(','))}]::uuid[])`.queryChunks
-          ? sql`${appointments.customerId} IN (${sql.join(customerIds.map(id => sql`${id}`))})`
-          : eq(appointments.customerId, customerIds[0])
-      );
+      .where(inArray(appointments.customerId, customerIds));
 
     const upcoming = allAppts.filter(
       (a) =>
@@ -571,9 +632,7 @@ app.get("/api/dashboard/suggestions/:clerkId", async (req, res) => {
       .where(
         and(
           eq(appointments.status, "COMPLETED"),
-          customerIds.length === 1
-            ? eq(appointments.customerId, customerIds[0])
-            : sql`${appointments.customerId} IN (${sql.join(customerIds.map(id => sql`${id}`))})`
+          inArray(appointments.customerId, customerIds)
         )
       );
 
@@ -782,7 +841,7 @@ app.get("/api/business/:domainId/appointments", async (req, res) => {
     const conditions = [eq(appointments.domainId, domainId)];
 
     if (from) conditions.push(gte(appointments.scheduledAt, new Date(from as string)));
-    if (to)   conditions.push(lte(appointments.scheduledAt, new Date(to as string)));
+    if (to) conditions.push(lte(appointments.scheduledAt, new Date(to as string)));
     if (status) conditions.push(eq(appointments.status, status as any));
 
     const rows = await db
@@ -814,19 +873,87 @@ app.get("/api/business/:domainId/appointments", async (req, res) => {
 /**
  * GET /api/business/:domainId/services
  * Retrieve all active services for a domain.
+ * Query params: includeInactive (boolean)
  */
 app.get("/api/business/:domainId/services", async (req, res) => {
   const { domainId } = req.params;
+  const { includeInactive } = req.query;
+
+  const conditions = [eq(services.domainId, domainId)];
+  if (includeInactive !== 'true') {
+    conditions.push(eq(services.active, true));
+  }
+
   try {
-    const rows = await db
-      .select()
-      .from(services)
-      .where(and(eq(services.domainId, domainId), eq(services.active, true)));
+    const rows = await db.select().from(services).where(and(...conditions));
     res.json({ services: rows });
   } catch (error) {
     console.error("Fetch services error:", error);
     res.status(500).json({ error: "Failed to load services" });
   }
+});
+
+/**
+ * POST /api/business/:domainId/services
+ * Creates a new service for a domain.
+ */
+app.post("/api/business/:domainId/services", async (req, res) => {
+  const { domainId } = req.params;
+  const { name, durationMins, price, active } = req.body;
+
+  if (!name || !durationMins || price === undefined) {
+    return res.status(400).json({ error: "Missing required fields: name, durationMins, price" });
+  }
+
+  try {
+    const [newService] = await db
+      .insert(services)
+      .values({
+        domainId,
+        name,
+        durationMins: Number(durationMins),
+        price: Number(price),
+        active: active === undefined ? true : Boolean(active),
+      })
+      .returning();
+    res.status(201).json({ service: newService });
+  } catch (error) {
+    console.error("Create service error:", error);
+    res.status(500).json({ error: "Failed to create service" });
+  }
+});
+
+/**
+ * PATCH /api/services/:serviceId
+ * Updates an existing service.
+ */
+app.patch("/api/services/:serviceId", async (req, res) => {
+  const { serviceId } = req.params;
+  const { name, durationMins, price, active } = req.body;
+
+  try {
+    const [updatedService] = await db
+      .update(services)
+      .set({ name, durationMins, price, active, updatedAt: new Date() })
+      .where(eq(services.id, serviceId))
+      .returning();
+
+    if (!updatedService) return res.status(404).json({ error: "Service not found" });
+    res.json({ service: updatedService });
+  } catch (error) {
+    console.error("Update service error:", error);
+    res.status(500).json({ error: "Failed to update service" });
+  }
+});
+
+/**
+ * DELETE /api/services/:serviceId
+ * Deletes a service.
+ */
+app.delete("/api/services/:serviceId", async (req, res) => {
+  const { serviceId } = req.params;
+  await db.delete(services).where(eq(services.id, serviceId));
+  res.status(204).send();
 });
 
 /**
@@ -844,6 +971,35 @@ app.get("/api/staff/:staffId/availability", async (req, res) => {
   } catch (error) {
     console.error("Fetch staff availability error:", error);
     res.status(500).json({ error: "Failed to load staff availability" });
+  }
+});
+
+/**
+ * PATCH /api/staff/:staffId
+ * Updates a staff member's properties (e.g., active status).
+ */
+app.patch("/api/staff/:staffId", async (req, res) => {
+  const { staffId } = req.params;
+  const { active } = req.body;
+
+  if (typeof active !== "boolean") {
+    return res.status(400).json({ error: "The 'active' field must be a boolean" });
+  }
+
+  try {
+    const [updatedStaff] = await db
+      .update(staffMembers)
+      .set({ active })
+      .where(eq(staffMembers.id, staffId))
+      .returning();
+
+    if (!updatedStaff) {
+      return res.status(404).json({ error: "Staff member not found" });
+    }
+    res.json({ staff: updatedStaff });
+  } catch (error) {
+    console.error("Staff update error:", error);
+    res.status(500).json({ error: "Failed to update staff member" });
   }
 });
 
@@ -867,3 +1023,158 @@ app.get("/api/appointments/:id/history", async (req, res) => {
   }
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// ADMIN API ROUTES
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * GET /api/admin/stats
+ * Returns system-wide aggregate statistics for the admin overview dashboard.
+ */
+app.get("/api/admin/stats", async (_req, res) => {
+  try {
+    const [userCount] = await db.select({ value: count() }).from(users);
+    const [domainCount] = await db.select({ value: count() }).from(domains);
+    const [apptCount] = await db.select({ value: count() }).from(appointments);
+
+    const recentUsers = await db
+      .select({
+        id: users.id,
+        fullname: users.fullname,
+        email: users.email,
+        createdAt: users.createdAt,
+      })
+      .from(users)
+      .orderBy(desc(users.createdAt))
+      .limit(5);
+
+    res.json({
+      stats: {
+        users: userCount.value,
+        domains: domainCount.value,
+        appointments: apptCount.value,
+      },
+      recentUsers,
+    });
+  } catch (error) {
+    console.error("Admin stats error:", error);
+    res.status(500).json({ error: "Failed to load admin stats" });
+  }
+});
+
+/**
+ * GET /api/admin/users
+ * Returns a paginated list of all users in the system.
+ * Query params: page (number), limit (number)
+ * Query params: page (number), limit (number), search (string)
+ */
+app.get("/api/admin/users", async (req, res) => {
+  const page = Number(req.query.page) || 1;
+  const limit = Number(req.query.limit) || 10;
+  const offset = (page - 1) * limit;
+  const search = req.query.search as string | undefined;
+
+  try {
+    const whereConditions = search
+      ? [ilike(users.fullname, `%${search}%`)]
+      : [];
+
+    const userList = await db
+      .select()
+      .from(users)
+      .where(and(...whereConditions))
+      .orderBy(desc(users.createdAt))
+      .limit(limit)
+      .offset(offset);
+
+    const [total] = await db.select({ value: count() }).from(users).where(and(...whereConditions));
+
+    res.json({ users: userList, total: total.value, page, limit });
+  } catch (error) {
+    console.error("Admin users fetch error:", error);
+    res.status(500).json({ error: "Failed to load users" });
+  }
+});
+
+/**
+ * PATCH /api/admin/users/:clerkId/promote
+ * Promotes a user to ADMIN.
+ */
+app.patch("/api/admin/users/:clerkId/promote", async (req, res) => {
+  const { clerkId } = req.params;
+  try {
+    await db.update(users).set({ type: "ADMIN" }).where(eq(users.clerkId, clerkId));
+    res.json({ success: true, message: "User promoted to ADMIN" });
+  } catch (error) {
+    console.error("Admin promotion error:", error);
+    res.status(500).json({ error: "Failed to promote user" });
+  }
+});
+
+/**
+ * PATCH /api/admin/users/:clerkId/demote
+ * Demotes an ADMIN back to an owner.
+ */
+app.patch("/api/admin/users/:clerkId/demote", async (req, res) => {
+  const { clerkId } = req.params;
+  try {
+    await db.update(users).set({ type: "owner" }).where(eq(users.clerkId, clerkId));
+    res.json({ success: true, message: "User demoted to owner" });
+  } catch (error) {
+    console.error("Admin demotion error:", error);
+    res.status(500).json({ error: "Failed to demote user" });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CHATBOT API ROUTES
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * GET /api/bot/:domainId
+ * Fetches the configuration for the chatbot for a specific domain.
+ * This includes the domain name, welcome message, and help desk questions.
+ */
+app.get("/api/bot/:domainId", async (req, res) => {
+  const { domainId } = req.params;
+  try {
+    const [domain] = await db
+      .select({
+        name: domains.name,
+        welcomeMessage: businessSettings.chatbotWelcomeMessage,
+        defaultServiceId: businessSettings.defaultServiceId,
+        icon: businessSettings.chatbotIcon,
+      })
+      .from(domains)
+      .leftJoin(businessSettings, eq(domains.id, businessSettings.domainId))
+      .where(eq(domains.id, domainId))
+      .limit(1);
+
+    if (!domain) {
+      return res.status(404).json({ error: "Domain not found" });
+    }
+
+    // In a real app, helpdesk questions would come from their own table.
+    // For now, we'll return some example questions.
+    const helpdesk = [
+      { id: "q1", question: "What are your hours?", answer: "We are open Monday to Friday, 9 AM to 5 PM." },
+      { id: "q2", question: "Where are you located?", answer: "We are located at 123 Main Street." },
+    ];
+
+    res.json({ ...domain, helpdesk });
+
+  } catch (error) {
+    console.error("Chatbot config fetch error:", error);
+    res.status(500).json({ error: "Failed to load chatbot configuration" });
+  }
+});
+
+app.get("/api/appointments", async (_req, res) => {
+  try {
+    const rows = await db.select().from(appointments).limit(20);
+    res.json({ items: rows });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: "Unable to load appointments" });
+  }
+});

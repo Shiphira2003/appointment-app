@@ -1,88 +1,89 @@
+import { Cron } from "croner";
 import { db } from "../db";
-import { appointments, customers, domains, services } from "../db/schema";
-import { eq, and, isNull, lte, gte } from "drizzle-orm";
-import nodemailer from "nodemailer";
+import { Appointment, appointments, customers, domains, services } from "../db/schema";
+import { and, gte, lte, eq, isNull } from "drizzle-orm";
 
-// Config transporter
-const transporter = nodemailer.createTransport({
-  service: "gmail",
-  auth: {
-    user: process.env.NODE_MAILER_EMAIL,
-    pass: process.env.NODE_MAILER_GMAIL_APP_PASSWORD,
-  },
-});
+type ReminderDetails = {
+  customerEmail: string;
+  customerName: string;
+  businessName: string;
+  serviceName: string;
+  appointmentTime: Date;
+};
 
-export const runReminderJob = async () => {
-  console.log("⏰ Running automated appointment reminders job...");
-  try {
+/**
+ * A mock email sending function. In a real application, this would use a service
+ * like Nodemailer, SendGrid, or Resend to send actual emails.
+ */
+async function sendReminderEmail(appointmentDetails: ReminderDetails) {
+  const { customerEmail, customerName, businessName, serviceName, appointmentTime } = appointmentDetails;
+  console.log("======================================================");
+  console.log(`📧 SENDING REMINDER EMAIL TO: ${customerEmail}`);
+  console.log(`   Customer: ${customerName}`);
+  console.log(`   Business: ${businessName}`);
+  console.log(`   Service: ${serviceName}`);
+  console.log(`   Time: ${appointmentTime.toLocaleString()}`);
+  console.log("======================================================");
+  // This is where your email sending logic would go.
+  // For now, we just log to the console.
+  return Promise.resolve();
+}
+
+export const startReminderScheduler = () => {
+  console.log("⏰ Reminder scheduler started. Will run every hour.");
+
+  // This cron job runs at the beginning of every hour.
+  Cron("0 * * * *", async () => {
+    console.log(`\n[${new Date().toISOString()}] 🏃 Running reminder job...`);
+
     const now = new Date();
-    // Look ahead 24 hours (1440 minutes) for upcoming appointments
-    const targetTime = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const in24Hours = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
-    const upcoming = await db
-      .select({
-        appointmentId: appointments.id,
-        scheduledAt: appointments.scheduledAt,
-        customerEmail: customers.email,
-        domainName: domains.name,
-        serviceName: services.name,
-      })
+    const upcomingAppointments = await db
+      .select() // Select all fields for email context
       .from(appointments)
-      .innerJoin(customers, eq(appointments.customerId, customers.id))
-      .innerJoin(domains, eq(appointments.domainId, domains.id))
-      .leftJoin(services, eq(appointments.serviceId, services.id))
       .where(
         and(
-          eq(appointments.status, "SCHEDULED"),
-          isNull(appointments.reminderSentAt),
-          lte(appointments.scheduledAt, targetTime),
-          gte(appointments.scheduledAt, now)
+          gte(appointments.scheduledAt, now),
+          lte(appointments.scheduledAt, in24Hours),
+          eq(appointments.status, "CONFIRMED"), // Only remind for confirmed appointments
+          isNull(appointments.reminderSentAt) // Only send once
         )
-      );
+      )
+      .leftJoin(customers, eq(appointments.customerId, customers.id))
+      .leftJoin(domains, eq(appointments.domainId, domains.id))
+      .leftJoin(services, eq(appointments.serviceId, services.id));
 
-    if (upcoming.length === 0) {
-      console.log("✓ No pending reminders to send.");
+    if (upcomingAppointments.length === 0) {
+      console.log("   -> No upcoming appointments to remind.");
       return;
     }
 
-    console.log(`✉ Found ${upcoming.length} upcoming appointments. Sending reminders...`);
+    console.log(`   -> Found ${upcomingAppointments.length} appointment(s) needing a reminder.`);
 
-    for (const appt of upcoming) {
-      if (!appt.customerEmail) {
-        console.log(`⚠️ Skipping appointment ${appt.appointmentId} (no email address).`);
-        continue;
-      }
+    for (const { appointment, customer, domain, service } of upcomingAppointments) {
+      if (!customer || !customer.email || !domain || !service) continue;
 
       try {
-        await transporter.sendMail({
-          from: process.env.NODE_MAILER_EMAIL,
-          to: appt.customerEmail,
-          subject: `Appointment Reminder - ${appt.domainName}`,
-          text: `Hi,\n\nThis is a reminder for your upcoming appointment for ${appt.serviceName || "services"} at ${new Date(appt.scheduledAt).toLocaleString()}.\n\nIf you need to reschedule or cancel, please visit your portal.\n\nBest regards,\nThe ${appt.domainName} Team`,
+        await db.transaction(async (tx) => {
+          // 1. Send the email
+          await sendReminderEmail({
+            customerEmail: customer.email,
+            customerName: customer.name || "Valued Customer",
+            businessName: domain.name,
+            serviceName: service.name,
+            appointmentTime: appointment.scheduledAt,
+          });
+
+          // 2. Update the database to mark the reminder as sent
+          await tx
+            .update(appointments)
+            .set({ reminderSentAt: new Date() })
+            .where(eq(appointments.id, appointment.id));
         });
-
-        // Mark as sent
-        await db
-          .update(appointments)
-          .set({ reminderSentAt: new Date() })
-          .where(eq(appointments.id, appt.appointmentId));
-
-        console.log(`✓ Sent reminder email to ${appt.customerEmail} for appointment ${appt.appointmentId}`);
-      } catch (mailError) {
-        console.error(`❌ Failed to send email to ${appt.customerEmail}:`, mailError);
+      } catch (error) {
+        console.error(`   -> ❌ Failed to process reminder for appointment ${appointment.id}:`, error);
       }
     }
-  } catch (error) {
-    console.error("❌ Error running reminder job:", error);
-  }
-};
-
-// Start the scheduler loop
-export const startReminderScheduler = () => {
-  // Run once immediately on start
-  runReminderJob();
-  
-  // Poll every 60 seconds
-  setInterval(runReminderJob, 60000);
-  console.log("🚀 Automated reminder scheduler started (polling every 60 seconds).");
+  });
 };
