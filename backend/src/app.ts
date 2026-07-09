@@ -1,0 +1,869 @@
+import cors from "cors";
+import express from "express";
+import { db } from "./db";
+import {
+  appointments,
+  users,
+  domains,
+  businessSettings,
+  services,
+  staffMembers,
+  staffAvailability,
+  customers,
+  appointmentHistory,
+} from "./db/schema";
+import { and, eq, gte, lte, count, sql, desc } from "drizzle-orm";
+import {
+  generateSlots,
+  filterAvailableSlots,
+  calculateBuffer,
+  formatSlots,
+  statusMachine,
+  TimeInterval,
+} from "./lib/booking-engine";
+
+export const app = express();
+
+const corsOrigin = process.env.CORS_ORIGIN;
+
+app.use(
+  cors({
+    origin: corsOrigin ? corsOrigin : true,
+  })
+);
+app.use(express.json());
+
+app.get("/health", (_req, res) => {
+  res.json({ status: "ok", service: "nexsched-backend" });
+});
+
+const ACTIVE_BOOKING_STATUSES = sql`('SCHEDULED','CONFIRMED','RESCHEDULED')`;
+
+async function findOverlapsInDb(
+  tx: any,
+  domainId: string,
+  staffId: string | null | undefined,
+  start: Date,
+  end: Date,
+  bufferMins: number
+): Promise<TimeInterval[]> {
+  const conditions = [
+    eq(appointments.domainId, domainId),
+    sql`${appointments.status} IN ${ACTIVE_BOOKING_STATUSES}`,
+    sql`${appointments.scheduledAt} < ${end}`,
+    sql`${appointments.scheduledAt} + (${appointments.durationMins} + ${bufferMins}) * interval '1 minute' > ${start}`,
+  ];
+
+  if (staffId) {
+    conditions.push(eq(appointments.staffId, staffId));
+  } else {
+    conditions.push(sql`${appointments.staffId} IS NULL`);
+  }
+
+  const rows = await tx
+    .select({
+      scheduledAt: appointments.scheduledAt,
+      durationMins: appointments.durationMins,
+    })
+    .from(appointments)
+    .where(and(...conditions));
+
+  return rows.map((row: { scheduledAt: Date; durationMins: number }) => {
+    const slotStart = new Date(row.scheduledAt);
+    return {
+      start: slotStart,
+      end: calculateBuffer(
+        new Date(slotStart.getTime() + row.durationMins * 60_000),
+        bufferMins
+      ),
+    };
+  });
+}
+
+app.get("/api/appointments", async (_req, res) => {
+  try {
+    const rows = await db.select().from(appointments).limit(20);
+    res.json({ items: rows });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({ message: "Unable to load appointments" });
+  }
+});
+
+// Business Onboarding Wizard Endpoint
+app.post("/api/business", async (req, res) => {
+  const {
+    clerkId,
+    fullname,
+    businessName,
+    businessIcon,
+    timezone,
+    openingTime, // e.g. "09:00"
+    closingTime, // e.g. "17:00"
+    slotIntervalMins,
+    services: initialServices,
+    staff: initialStaff,
+  } = req.body;
+
+  if (!clerkId || !businessName) {
+    return res.status(400).json({ error: "Missing clerkId or businessName" });
+  }
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      // 1. Identify or create the owner user
+      let [owner] = await tx
+        .select()
+        .from(users)
+        .where(eq(users.clerkId, clerkId))
+        .limit(1);
+
+      if (!owner) {
+        [owner] = await tx
+          .insert(users)
+          .values({
+            clerkId,
+            fullname: fullname || "Business Owner",
+            type: "owner",
+          })
+          .returning();
+      }
+
+      // 2. Create the business domain
+      const [domain] = await tx
+        .insert(domains)
+        .values({
+          name: businessName,
+          icon: businessIcon || "default-icon",
+          userId: owner.id,
+        })
+        .returning();
+
+      // 3. Create Business Settings
+      const [settings] = await tx
+        .insert(businessSettings)
+        .values({
+          domainId: domain.id,
+          timezone: timezone || "Africa/Nairobi",
+          slotIntervalMins: Number(slotIntervalMins || 30),
+        })
+        .returning();
+
+      // 4. Create initial services
+      const createdServices = [];
+      if (initialServices && Array.isArray(initialServices)) {
+        for (const s of initialServices) {
+          const [newService] = await tx
+            .insert(services)
+            .values({
+              domainId: domain.id,
+              name: s.name,
+              durationMins: Number(s.durationMins || 30),
+              price: Number(s.price || 0),
+            })
+            .returning();
+          createdServices.push(newService);
+        }
+      }
+
+      // 5. Create initial staff members and map their availability hours (Mon-Fri)
+      const createdStaff = [];
+      if (initialStaff && Array.isArray(initialStaff)) {
+        for (const st of initialStaff) {
+          const [staff] = await tx
+            .insert(staffMembers)
+            .values({
+              domainId: domain.id,
+              name: st.name,
+              email: st.email || null,
+              phone: st.phone || null,
+            })
+            .returning();
+
+          // Initialize Monday to Friday availability
+          for (let day = 1; day <= 5; day++) {
+            await tx.insert(staffAvailability).values({
+              staffId: staff.id,
+              dayOfWeek: day,
+              startTime: openingTime || "09:00",
+              endTime: closingTime || "17:00",
+              available: true,
+            });
+          }
+
+          createdStaff.push(staff);
+        }
+      }
+
+      return {
+        domainId: domain.id,
+        businessName: domain.name,
+        settings,
+        servicesCount: createdServices.length,
+        staffCount: createdStaff.length,
+      };
+    });
+
+    res.status(201).json({
+      message: "Business onboarding complete!",
+      data: result,
+    });
+  } catch (error) {
+    console.error("Onboarding error:", error);
+    res.status(500).json({ error: "Failed to onboard business" });
+  }
+});
+
+// Dynamic Availability Calculation Endpoint
+app.get("/api/availability", async (req, res) => {
+  const { domainId, date, staffId, serviceId } = req.query;
+
+  if (!domainId || !date || !serviceId) {
+    return res
+      .status(400)
+      .json({ error: "Missing domainId, serviceId or date parameters" });
+  }
+
+  try {
+    const targetDate = new Date(date as string);
+    const dayOfWeek = targetDate.getDay();
+
+    const [settings] = await db
+      .select()
+      .from(businessSettings)
+      .where(eq(businessSettings.domainId, domainId as string))
+      .limit(1);
+
+    const [service] = await db
+      .select({ durationMins: services.durationMins })
+      .from(services)
+      .where(
+        and(
+          eq(services.id, serviceId as string),
+          eq(services.domainId, domainId as string),
+          eq(services.active, true)
+        )
+      )
+      .limit(1);
+
+    if (!service) {
+      return res.status(404).json({ error: "Service not found" });
+    }
+
+    const slotInterval = settings?.slotIntervalMins ?? 30;
+    const bufferMins = settings?.bookingBufferMins ?? 0;
+
+    const staffConditions = [
+      eq(staffMembers.domainId, domainId as string),
+      eq(staffMembers.active, true),
+      eq(staffAvailability.dayOfWeek, dayOfWeek),
+      eq(staffAvailability.available, true),
+    ];
+    if (staffId) {
+      staffConditions.push(eq(staffMembers.id, staffId as string));
+    }
+
+    const availabilities = await db
+      .select({
+        staffId: staffMembers.id,
+        startTime: staffAvailability.startTime,
+        endTime: staffAvailability.endTime,
+      })
+      .from(staffMembers)
+      .innerJoin(staffAvailability, eq(staffMembers.id, staffAvailability.staffId))
+      .where(and(...staffConditions));
+
+    if (availabilities.length === 0) {
+      return res.json({ slots: [] });
+    }
+
+    const startOfDay = new Date(targetDate);
+    startOfDay.setHours(0, 0, 0, 0);
+    const endOfDay = new Date(targetDate);
+    endOfDay.setHours(23, 59, 59, 999);
+
+    const slotsByStart = new Map<string, { start: string; end: string; startLocal: string }>();
+
+    for (const avail of availabilities) {
+      const candidateSlots = generateSlots(
+        targetDate,
+        avail.startTime,
+        avail.endTime,
+        service.durationMins,
+        slotInterval
+      );
+
+      const bookedIntervals = await findOverlapsInDb(
+        db,
+        domainId as string,
+        avail.staffId,
+        startOfDay,
+        endOfDay,
+        bufferMins
+      );
+
+      const availableIntervals = filterAvailableSlots(candidateSlots, bookedIntervals);
+      const formattedSlots = formatSlots(availableIntervals);
+      for (const slot of formattedSlots) {
+        slotsByStart.set(slot.start, slot);
+      }
+    }
+
+    const slots = Array.from(slotsByStart.values()).sort(
+      (a, b) => new Date(a.start).getTime() - new Date(b.start).getTime()
+    );
+
+    res.json({ slots });
+  } catch (error) {
+    console.error("Availability calculation error:", error);
+    res.status(500).json({ error: "Failed to calculate availability slots" });
+  }
+});
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DASHBOARD API ROUTES
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * GET /api/dashboard/owner/:clerkId
+ * Aggregates quick-view stats for a Business Owner:
+ *   - Total appointments today
+ *   - Pending (SCHEDULED) requests
+ *   - Upcoming cancellations (CANCELLED in the next 7 days)
+ */
+app.get("/api/dashboard/owner/:clerkId", async (req, res) => {
+  const { clerkId } = req.params;
+  try {
+    // Resolve owner → domains
+    const ownerDomains = await db
+      .select({ id: domains.id })
+      .from(domains)
+      .innerJoin(users, eq(domains.userId, users.id))
+      .where(eq(users.clerkId, clerkId));
+
+    if (!ownerDomains.length) {
+      return res.json({ today: 0, pending: 0, cancellations: 0, domains: [] });
+    }
+
+    const domainIds = ownerDomains.map((d) => d.id);
+
+    const now = new Date();
+    const todayStart = new Date(now); todayStart.setHours(0, 0, 0, 0);
+    const todayEnd   = new Date(now); todayEnd.setHours(23, 59, 59, 999);
+    const weekEnd    = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+
+    // Build counts for each domain and aggregate
+    let todayTotal = 0, pendingTotal = 0, cancellationsTotal = 0;
+
+    for (const domainId of domainIds) {
+      const [todayRow] = await db
+        .select({ val: count() })
+        .from(appointments)
+        .where(
+          and(
+            eq(appointments.domainId, domainId),
+            gte(appointments.scheduledAt, todayStart),
+            lte(appointments.scheduledAt, todayEnd)
+          )
+        );
+      todayTotal += Number(todayRow?.val ?? 0);
+
+      const [pendingRow] = await db
+        .select({ val: count() })
+        .from(appointments)
+        .where(
+          and(
+            eq(appointments.domainId, domainId),
+            eq(appointments.status, "SCHEDULED")
+          )
+        );
+      pendingTotal += Number(pendingRow?.val ?? 0);
+
+      const [cancelRow] = await db
+        .select({ val: count() })
+        .from(appointments)
+        .where(
+          and(
+            eq(appointments.domainId, domainId),
+            eq(appointments.status, "CANCELLED"),
+            gte(appointments.cancelledAt, now),
+            lte(appointments.cancelledAt, weekEnd)
+          )
+        );
+      cancellationsTotal += Number(cancelRow?.val ?? 0);
+    }
+
+    res.json({
+      today: todayTotal,
+      pending: pendingTotal,
+      cancellations: cancellationsTotal,
+      domainIds,
+    });
+  } catch (error) {
+    console.error("Owner dashboard error:", error);
+    res.status(500).json({ error: "Failed to load owner dashboard stats" });
+  }
+});
+
+/**
+ * GET /api/dashboard/staff/:domainId
+ * Returns all active staff members for a domain.
+ */
+app.get("/api/dashboard/staff/:domainId", async (req, res) => {
+  const { domainId } = req.params;
+  try {
+    const staff = await db
+      .select()
+      .from(staffMembers)
+      .where(and(eq(staffMembers.domainId, domainId), eq(staffMembers.active, true)));
+    res.json({ staff });
+  } catch (error) {
+    console.error("Staff fetch error:", error);
+    res.status(500).json({ error: "Failed to load staff" });
+  }
+});
+
+/**
+ * GET /api/dashboard/customer/:clerkId
+ * Returns upcoming and past appointments for a Customer (Clerk user).
+ */
+app.get("/api/dashboard/customer/:clerkId", async (req, res) => {
+  const { clerkId } = req.params;
+  try {
+    const now = new Date();
+
+    // Find all customer records linked to this Clerk user
+    const customerRecords = await db
+      .select({ id: customers.id, domainId: customers.domainId })
+      .from(customers)
+      .where(eq(customers.clerkId, clerkId));
+
+    if (!customerRecords.length) {
+      return res.json({ upcoming: [], past: [] });
+    }
+
+    const customerIds = customerRecords.map((c) => c.id);
+
+    const allAppts = await db
+      .select({
+        id: appointments.id,
+        scheduledAt: appointments.scheduledAt,
+        status: appointments.status,
+        durationMins: appointments.durationMins,
+        notes: appointments.notes,
+        serviceId: appointments.serviceId,
+        staffId: appointments.staffId,
+        domainId: appointments.domainId,
+        customerId: appointments.customerId,
+        serviceName: services.name,
+        staffName: staffMembers.name,
+        domainName: domains.name,
+      })
+      .from(appointments)
+      .leftJoin(services, eq(appointments.serviceId, services.id))
+      .leftJoin(staffMembers, eq(appointments.staffId, staffMembers.id))
+      .leftJoin(domains, eq(appointments.domainId, domains.id))
+      .where(
+        sql`${appointments.customerId} = ANY(ARRAY[${sql.raw(customerIds.map(() => '?').join(','))}]::uuid[])`.queryChunks
+          ? sql`${appointments.customerId} IN (${sql.join(customerIds.map(id => sql`${id}`))})`
+          : eq(appointments.customerId, customerIds[0])
+      );
+
+    const upcoming = allAppts.filter(
+      (a) =>
+        new Date(a.scheduledAt) >= now &&
+        ["SCHEDULED", "CONFIRMED", "RESCHEDULED"].includes(a.status)
+    );
+    const past = allAppts.filter(
+      (a) =>
+        new Date(a.scheduledAt) < now ||
+        ["COMPLETED", "CANCELLED", "NO_SHOW"].includes(a.status)
+    );
+
+    res.json({ upcoming, past });
+  } catch (error) {
+    console.error("Customer dashboard error:", error);
+    res.status(500).json({ error: "Failed to load customer appointments" });
+  }
+});
+
+/**
+ * PATCH /api/appointments/:id
+ * One-click reschedule or cancel an appointment.
+ * Body: { status: "CANCELLED" | "RESCHEDULED", scheduledAt?: string, cancellationReason?: string }
+ */
+app.patch("/api/appointments/:id", async (req, res) => {
+  const { id } = req.params;
+  const { status, scheduledAt, cancellationReason } = req.body;
+  try {
+    const [existing] = await db
+      .select({ status: appointments.status })
+      .from(appointments)
+      .where(eq(appointments.id, id))
+      .limit(1);
+
+    if (!existing) {
+      return res.status(404).json({ error: "Appointment not found" });
+    }
+
+    const transition = statusMachine(existing.status as any, status);
+    if (!transition.ok) {
+      return res.status(400).json({ error: transition.error });
+    }
+
+    const updateData: Record<string, unknown> = {
+      status,
+      updatedAt: new Date(),
+    };
+    if (status === "CANCELLED") {
+      updateData.cancelledAt = new Date();
+      if (cancellationReason) updateData.cancellationReason = cancellationReason;
+    }
+    if (status === "RESCHEDULED" && scheduledAt) {
+      updateData.scheduledAt = new Date(scheduledAt);
+    }
+
+    const [updated] = await db
+      .update(appointments)
+      .set(updateData as any)
+      .where(eq(appointments.id, id))
+      .returning();
+
+    if (!updated) return res.status(404).json({ error: "Appointment not found" });
+    res.json({ appointment: updated });
+  } catch (error) {
+    console.error("Appointment update error:", error);
+    res.status(500).json({ error: "Failed to update appointment" });
+  }
+});
+
+/**
+ * GET /api/dashboard/suggestions/:clerkId
+ * Returns Quick Book suggestions: the top 3 services a customer has booked before.
+ */
+app.get("/api/dashboard/suggestions/:clerkId", async (req, res) => {
+  const { clerkId } = req.params;
+  try {
+    // Find customer records for this Clerk user
+    const customerRecords = await db
+      .select({ id: customers.id })
+      .from(customers)
+      .where(eq(customers.clerkId, clerkId));
+
+    if (!customerRecords.length) return res.json({ suggestions: [] });
+
+    const customerIds = customerRecords.map((c) => c.id);
+
+    // Get all past completed appointments with service info
+    const pastAppts = await db
+      .select({
+        serviceId: appointments.serviceId,
+        serviceName: services.name,
+        durationMins: services.durationMins,
+        price: services.price,
+        domainId: appointments.domainId,
+        domainName: domains.name,
+      })
+      .from(appointments)
+      .leftJoin(services, eq(appointments.serviceId, services.id))
+      .leftJoin(domains, eq(appointments.domainId, domains.id))
+      .where(
+        and(
+          eq(appointments.status, "COMPLETED"),
+          customerIds.length === 1
+            ? eq(appointments.customerId, customerIds[0])
+            : sql`${appointments.customerId} IN (${sql.join(customerIds.map(id => sql`${id}`))})`
+        )
+      );
+
+    // Count frequency of each service
+    const serviceFreq = new Map<string, { serviceName: string; durationMins: number | null; price: number | null; domainName: string | null; count: number }>();
+    for (const a of pastAppts) {
+      if (!a.serviceId) continue;
+      const entry = serviceFreq.get(a.serviceId);
+      if (entry) {
+        entry.count++;
+      } else {
+        serviceFreq.set(a.serviceId, {
+          serviceName: a.serviceName ?? "Unknown Service",
+          durationMins: a.durationMins,
+          price: a.price,
+          domainName: a.domainName,
+          count: 1,
+        });
+      }
+    }
+
+    const suggestions = Array.from(serviceFreq.entries())
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, 3)
+      .map(([serviceId, data]) => ({ serviceId, ...data }));
+
+    res.json({ suggestions });
+  } catch (error) {
+    console.error("Suggestions error:", error);
+    res.status(500).json({ error: "Failed to load suggestions" });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// CORE BOOKING TRANSACTION
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * POST /api/appointments
+ * The "core transaction" — creates a new appointment with overlap prevention.
+ *
+ * Body:
+ *   domainId      string   — required
+ *   serviceId     string   — required
+ *   staffId       string   — optional (auto-assigned if omitted)
+ *   customerId    string   — required (Customer table id)
+ *   scheduledAt   string   — ISO datetime, required
+ *   notes         string   — optional
+ *
+ * Returns 409 if the chosen slot is already taken.
+ */
+app.post("/api/appointments", async (req, res) => {
+  const { domainId, serviceId, staffId, customerId, scheduledAt, notes } = req.body;
+
+  if (!domainId || !serviceId || !customerId || !scheduledAt) {
+    return res.status(400).json({
+      error: "Missing required fields: domainId, serviceId, customerId, scheduledAt",
+    });
+  }
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      // 1. Load service to get duration
+      const [service] = await tx
+        .select({ durationMins: services.durationMins })
+        .from(services)
+        .where(eq(services.id, serviceId))
+        .limit(1);
+
+      if (!service) throw new Error("SERVICE_NOT_FOUND");
+
+      const startAt = new Date(scheduledAt);
+      const endAt = new Date(startAt.getTime() + service.durationMins * 60_000);
+
+      // 2. Load booking buffer from business settings
+      const [settings] = await tx
+        .select({ bookingBufferMins: businessSettings.bookingBufferMins })
+        .from(businessSettings)
+        .where(eq(businessSettings.domainId, domainId))
+        .limit(1);
+
+      const bufferMins = settings?.bookingBufferMins ?? 0;
+      const requestedEndWithBuffer = calculateBuffer(endAt, bufferMins);
+
+      // Lock active appointments for this booking resource during validation.
+      // This keeps check+insert atomic under concurrent POST requests.
+      if (staffId) {
+        await tx.execute(sql`
+          SELECT "id"
+          FROM "Appointment"
+          WHERE "domainId" = ${domainId}
+            AND "staffId" = ${staffId}
+            AND "status" IN ('SCHEDULED','CONFIRMED','RESCHEDULED')
+          FOR UPDATE
+        `);
+      } else {
+        await tx.execute(sql`
+          SELECT "id"
+          FROM "Appointment"
+          WHERE "domainId" = ${domainId}
+            AND "staffId" IS NULL
+            AND "status" IN ('SCHEDULED','CONFIRMED','RESCHEDULED')
+          FOR UPDATE
+        `);
+      }
+
+      const overlaps = await findOverlapsInDb(
+        tx,
+        domainId,
+        staffId ?? null,
+        startAt,
+        requestedEndWithBuffer,
+        bufferMins
+      );
+      const conflict = overlaps.length > 0;
+
+      if (conflict) {
+        throw new Error("SLOT_TAKEN");
+      }
+
+      // 4. Insert the appointment
+      const [newAppt] = await tx
+        .insert(appointments)
+        .values({
+          domainId,
+          serviceId,
+          customerId,
+          staffId: staffId ?? null,
+          scheduledAt: startAt,
+          durationMins: service.durationMins,
+          status: "SCHEDULED",
+          notes: notes ?? null,
+          source: "web",
+        })
+        .returning();
+
+      return newAppt;
+    });
+
+    return res.status(201).json({
+      message: "Appointment booked successfully",
+      appointment: result,
+    });
+  } catch (error: any) {
+    if (error.message === "SLOT_TAKEN") {
+      return res.status(409).json({
+        error: "This time slot is already booked. Please choose another time.",
+      });
+    }
+    if (error.message === "SERVICE_NOT_FOUND") {
+      return res.status(404).json({ error: "Service not found" });
+    }
+    console.error("Appointment creation error:", error);
+    return res.status(500).json({ error: "Failed to create appointment" });
+  }
+});
+
+/**
+ * GET /api/appointments/:id
+ * Fetch a single appointment with full service, staff, and customer details.
+ */
+app.get("/api/appointments/:id", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const [appt] = await db
+      .select({
+        id: appointments.id,
+        scheduledAt: appointments.scheduledAt,
+        durationMins: appointments.durationMins,
+        status: appointments.status,
+        notes: appointments.notes,
+        cancellationReason: appointments.cancellationReason,
+        createdAt: appointments.createdAt,
+        serviceName: services.name,
+        servicePrice: services.price,
+        staffName: staffMembers.name,
+        domainName: domains.name,
+      })
+      .from(appointments)
+      .leftJoin(services, eq(appointments.serviceId, services.id))
+      .leftJoin(staffMembers, eq(appointments.staffId, staffMembers.id))
+      .leftJoin(domains, eq(appointments.domainId, domains.id))
+      .where(eq(appointments.id, id))
+      .limit(1);
+
+    if (!appt) {
+      return res.status(404).json({ error: "Appointment not found" });
+    }
+    res.json({ appointment: appt });
+  } catch (error) {
+    console.error("Appointment fetch error:", error);
+    res.status(500).json({ error: "Failed to fetch appointment" });
+  }
+});
+
+/**
+ * GET /api/business/:domainId/appointments
+ * Fetch all appointments for a domain, optionally filtered by date range.
+ * Query params: from (ISO date), to (ISO date), status
+ */
+app.get("/api/business/:domainId/appointments", async (req, res) => {
+  const { domainId } = req.params;
+  const { from, to, status } = req.query;
+
+  try {
+    const conditions = [eq(appointments.domainId, domainId)];
+
+    if (from) conditions.push(gte(appointments.scheduledAt, new Date(from as string)));
+    if (to)   conditions.push(lte(appointments.scheduledAt, new Date(to as string)));
+    if (status) conditions.push(eq(appointments.status, status as any));
+
+    const rows = await db
+      .select({
+        id: appointments.id,
+        scheduledAt: appointments.scheduledAt,
+        durationMins: appointments.durationMins,
+        status: appointments.status,
+        notes: appointments.notes,
+        serviceName: services.name,
+        servicePrice: services.price,
+        staffName: staffMembers.name,
+        staffId: appointments.staffId,
+        customerId: appointments.customerId,
+      })
+      .from(appointments)
+      .leftJoin(services, eq(appointments.serviceId, services.id))
+      .leftJoin(staffMembers, eq(appointments.staffId, staffMembers.id))
+      .where(and(...conditions))
+      .orderBy(appointments.scheduledAt);
+
+    res.json({ appointments: rows, total: rows.length });
+  } catch (error) {
+    console.error("Business appointments error:", error);
+    res.status(500).json({ error: "Failed to load appointments" });
+  }
+});
+
+/**
+ * GET /api/business/:domainId/services
+ * Retrieve all active services for a domain.
+ */
+app.get("/api/business/:domainId/services", async (req, res) => {
+  const { domainId } = req.params;
+  try {
+    const rows = await db
+      .select()
+      .from(services)
+      .where(and(eq(services.domainId, domainId), eq(services.active, true)));
+    res.json({ services: rows });
+  } catch (error) {
+    console.error("Fetch services error:", error);
+    res.status(500).json({ error: "Failed to load services" });
+  }
+});
+
+/**
+ * GET /api/staff/:staffId/availability
+ * Retrieve weekly availability rules of a specific staff member.
+ */
+app.get("/api/staff/:staffId/availability", async (req, res) => {
+  const { staffId } = req.params;
+  try {
+    const rows = await db
+      .select()
+      .from(staffAvailability)
+      .where(eq(staffAvailability.staffId, staffId));
+    res.json({ availability: rows });
+  } catch (error) {
+    console.error("Fetch staff availability error:", error);
+    res.status(500).json({ error: "Failed to load staff availability" });
+  }
+});
+
+/**
+ * GET /api/appointments/:id/history
+ * Fetch the last 3 history audit trail entries for a specific appointment.
+ */
+app.get("/api/appointments/:id/history", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const rows = await db
+      .select()
+      .from(appointmentHistory)
+      .where(eq(appointmentHistory.appointmentId, id))
+      .orderBy(desc(appointmentHistory.createdAt))
+      .limit(3);
+    res.json({ history: rows });
+  } catch (error) {
+    console.error("Fetch appointment history error:", error);
+    res.status(500).json({ error: "Failed to load appointment history" });
+  }
+});
+

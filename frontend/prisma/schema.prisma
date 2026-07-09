@@ -1,0 +1,371 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  fullname  String
+  clerkId   String   @unique
+  type      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  stripeId String?
+
+  domains Domain[]
+
+  campaign Campaign[]
+
+  subscription Billings?
+}
+
+model Domain {
+  id   String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name String
+  icon String
+
+  chatBot         ChatBot?
+  settings        BusinessSettings?
+  services        Service[]
+  staff           StaffMember[]
+  appointments    Appointment[]
+  customerHistory CustomerHistory[]
+  helpdesk        HelpDesk[]
+  filterQuestions FilterQuestions[]
+  products        Product[]
+
+  customer   Customer[]
+  User       User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId     String?    @db.Uuid
+  Campaign   Campaign?  @relation(fields: [campaignId], references: [id])
+  campaignId String?    @db.Uuid
+}
+
+model ChatBot {
+  id             String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  welcomeMessage String?
+  icon           String?
+  background     String?
+  textColor      String?
+  helpdesk       Boolean @default(false)
+  Domain         Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId       String? @unique @db.Uuid
+}
+
+model Billings {
+  id      String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  plan    Plans   @default(STANDARD)
+  credits Int     @default(10)
+  User    User?   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId  String? @unique @db.Uuid
+}
+
+model HelpDesk {
+  id       String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  question String
+  answer   String
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @db.Uuid
+}
+
+model FilterQuestions {
+  id       String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  question String
+  answered String?
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @db.Uuid
+}
+
+model CustomerResponses {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  question   String
+  answered   String?
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customerId String   @db.Uuid
+}
+
+model Customer {
+  id    String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email String?
+
+  questions CustomerResponses[]
+
+  chatRoom ChatRoom[]
+
+  booking Bookings[]
+  appointments Appointment[]
+  history CustomerHistory[]
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @db.Uuid
+}
+
+model ChatRoom {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  live       Boolean   @default(false)
+  mailed     Boolean   @default(false)
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  Customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customerId String?   @db.Uuid
+
+  message ChatMessage[]
+}
+
+model ChatMessage {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  message    String
+  role       Role?
+  createdAt  DateTime  @default(now())
+  updatedAt  DateTime  @updatedAt
+  ChatRoom   ChatRoom? @relation(fields: [chatRoomId], references: [id], onDelete: Cascade)
+  chatRoomId String?   @db.Uuid
+  seen       Boolean   @default(false)
+}
+
+model Bookings {
+  id         String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  date       DateTime
+  slot       String
+  email      String
+  Customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customerId String?   @db.Uuid
+  domainId   String?   @db.Uuid
+  createdAt  DateTime  @default(now())
+}
+
+model BusinessSettings {
+  id                     String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  timezone               String  @default("UTC")
+  slotIntervalMins       Int     @default(30)
+  bookingBufferMins      Int     @default(0)
+  cancellationWindowHrs  Int     @default(24)
+  reminderLeadMinutes    Int     @default(1440)
+  allowCustomerCancel    Boolean @default(true)
+  allowCustomerReschedule Boolean @default(true)
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @unique @db.Uuid
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Service {
+  id           String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name         String
+  description  String?
+  durationMins  Int
+  price        Int?
+  active       Boolean @default(true)
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @db.Uuid
+
+  appointments Appointment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([domainId])
+}
+
+model StaffMember {
+  id        String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String
+  email     String?
+  phone     String?
+  role      String?
+  active    Boolean @default(true)
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @db.Uuid
+
+  availability StaffAvailability[]
+  appointments Appointment[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([domainId])
+}
+
+model StaffAvailability {
+  id         String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  dayOfWeek  Int
+  startTime  String
+  endTime    String
+  available  Boolean @default(true)
+
+  StaffMember StaffMember? @relation(fields: [staffId], references: [id], onDelete: Cascade)
+  staffId     String? @db.Uuid
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([staffId, dayOfWeek])
+}
+
+model Appointment {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scheduledAt       DateTime
+  durationMins      Int
+  status            AppointmentStatus @default(SCHEDULED)
+  source            String?
+  notes             String?
+  cancellationReason String?
+  cancelledAt       DateTime?
+  completedAt       DateTime?
+  reminderSentAt    DateTime?
+
+  Customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customerId String? @db.Uuid
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @db.Uuid
+
+  Service   Service? @relation(fields: [serviceId], references: [id], onDelete: SetNull)
+  serviceId String? @db.Uuid
+
+  StaffMember   StaffMember? @relation(fields: [staffId], references: [id], onDelete: SetNull)
+  staffId String? @db.Uuid
+
+  reminders AppointmentReminder[]
+  history    AppointmentHistory[]
+  customerHistory CustomerHistory[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([domainId, scheduledAt])
+  @@index([customerId, scheduledAt])
+  @@index([staffId, scheduledAt])
+}
+
+model AppointmentReminder {
+  id             String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  channel        ReminderChannel @default(EMAIL)
+  status         ReminderStatus  @default(PENDING)
+  scheduledFor   DateTime
+  sentAt         DateTime?
+  message        String?
+
+  Appointment   Appointment? @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  appointmentId String? @db.Uuid
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([appointmentId, scheduledFor])
+}
+
+model AppointmentHistory {
+  id           String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  event        AppointmentEvent
+  details      String?
+
+  Appointment   Appointment? @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  appointmentId String? @db.Uuid
+
+  createdAt DateTime @default(now())
+
+  @@index([appointmentId, createdAt])
+}
+
+model CustomerHistory {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  event       String
+  details     String?
+
+  Customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customerId String? @db.Uuid
+
+  Domain   Domain? @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId String? @db.Uuid
+
+  Appointment   Appointment? @relation(fields: [appointmentId], references: [id], onDelete: SetNull)
+  appointmentId String? @db.Uuid
+
+  createdAt DateTime @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([domainId, createdAt])
+}
+
+model Campaign {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String
+  customers String[]
+  domain    Domain[]
+  template  String?
+  User      User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId    String?  @db.Uuid
+  createdAt DateTime @default(now())
+}
+
+model Product {
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name      String
+  price     Int
+  image     String
+  createdAt DateTime @default(now())
+  Domain    Domain?  @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  domainId  String?  @db.Uuid
+}
+
+enum Plans {
+  STANDARD
+  PRO
+  ULTIMATE
+}
+
+enum Role {
+  user
+  assistant
+}
+
+enum AppointmentStatus {
+  SCHEDULED
+  CONFIRMED
+  RESCHEDULED
+  CANCELLED
+  COMPLETED
+  NO_SHOW
+}
+
+enum ReminderChannel {
+  EMAIL
+  SMS
+  WHATSAPP
+  PUSH
+}
+
+enum ReminderStatus {
+  PENDING
+  SENT
+  FAILED
+  CANCELLED
+}
+
+enum AppointmentEvent {
+  BOOKED
+  CONFIRMED
+  RESCHEDULED
+  CANCELLED
+  REMINDER_SENT
+  COMPLETED
+  NO_SHOW
+}
