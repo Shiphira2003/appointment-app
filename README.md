@@ -72,5 +72,4 @@ To promote your first account:
 - Clerk authentication
 - Drizzle ORM
 - PostgreSQL / Neon
-- Stripe
 - Tailwind CSS

@@ -1,33 +1,11 @@
 import { Cron } from "croner";
 import { db } from "../db";
-import { Appointment, appointments, customers, domains, services } from "../db/schema";
+import { appointments, customers, domains, services } from "../db/schema";
 import { and, gte, lte, eq, isNull } from "drizzle-orm";
+import { Resend } from "resend";
+import { AppointmentReminderEmail } from "../emails/AppointmentReminderEmail";
 
-type ReminderDetails = {
-  customerEmail: string;
-  customerName: string;
-  businessName: string;
-  serviceName: string;
-  appointmentTime: Date;
-};
-
-/**
- * A mock email sending function. In a real application, this would use a service
- * like Nodemailer, SendGrid, or Resend to send actual emails.
- */
-async function sendReminderEmail(appointmentDetails: ReminderDetails) {
-  const { customerEmail, customerName, businessName, serviceName, appointmentTime } = appointmentDetails;
-  console.log("======================================================");
-  console.log(`📧 SENDING REMINDER EMAIL TO: ${customerEmail}`);
-  console.log(`   Customer: ${customerName}`);
-  console.log(`   Business: ${businessName}`);
-  console.log(`   Service: ${serviceName}`);
-  console.log(`   Time: ${appointmentTime.toLocaleString()}`);
-  console.log("======================================================");
-  // This is where your email sending logic would go.
-  // For now, we just log to the console.
-  return Promise.resolve();
-}
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 export const startReminderScheduler = () => {
   console.log("⏰ Reminder scheduler started. Will run every hour.");
@@ -44,8 +22,8 @@ export const startReminderScheduler = () => {
       .from(appointments)
       .where(
         and(
-          gte(appointments.scheduledAt, now),
-          lte(appointments.scheduledAt, in24Hours),
+          gte(appointments.scheduledAt, now), // Appointment is in the future
+          lte(appointments.scheduledAt, in24Hours), // And within the next 24 hours
           eq(appointments.status, "CONFIRMED"), // Only remind for confirmed appointments
           isNull(appointments.reminderSentAt) // Only send once
         )
@@ -65,17 +43,32 @@ export const startReminderScheduler = () => {
       if (!customer || !customer.email || !domain || !service) continue;
 
       try {
+        const appointmentDate = new Date(appointment.scheduledAt);
+        const formattedDate = appointmentDate.toLocaleDateString("en-US", {
+          weekday: "long", year: "numeric", month: "long", day: "numeric",
+        });
+        const formattedTime = appointmentDate.toLocaleTimeString("en-US", {
+          hour: "numeric", minute: "2-digit", hour12: true,
+        });
+
         await db.transaction(async (tx) => {
-          // 1. Send the email
-          await sendReminderEmail({
-            customerEmail: customer.email,
-            customerName: customer.name || "Valued Customer",
-            businessName: domain.name,
-            serviceName: service.name,
-            appointmentTime: appointment.scheduledAt,
+          // 1. Send the reminder email via Resend
+          await resend.emails.send({
+            from: `Noreply <noreply@${process.env.RESEND_DOMAIN}>`, // Replace with your verified Resend domain
+            to: [customer.email!],
+            subject: `Reminder: Your appointment with ${domain.name} is tomorrow`,
+            react: AppointmentReminderEmail({
+              customerName: customer.email!, // Or a real name if you collect it
+              appointmentDate: formattedDate,
+              appointmentTime: formattedTime,
+              serviceName: service.name,
+              businessName: domain.name,
+              businessIcon: domain.icon,
+              dashboardUrl: `${process.env.CORS_ORIGIN}/dashboard`, // Link to customer dashboard
+            }),
           });
 
-          // 2. Update the database to mark the reminder as sent
+          // 2. Update the appointment to mark the reminder as sent
           await tx
             .update(appointments)
             .set({ reminderSentAt: new Date() })

@@ -1,4 +1,5 @@
 "use server";
+import { getAuthToken } from "@/lib/get-auth-token";
 
 const backendUrl = process.env.NEXT_PUBLIC_BACKEND_API_URL || "http://localhost:5050";
 
@@ -59,7 +60,7 @@ export const onGetDomainBySlug = async (slug: string) => {
 
 /**
  * Registers a customer for a specific domain portal. Finds or creates a customer record.
-he system should always communucate * This now calls the backend's `POST /api/customers/register` endpoint.
+ * This now calls the backend's `POST /api/customers/register` endpoint.
  */
 export const onRegisterPortalCustomer = async (
   domainId: string,
@@ -91,13 +92,15 @@ export const onBookNewAppointment = async (
   serviceId: string,
   customerId: string,
   scheduledAt: string,
-  notes?: string
+  notes?: string,
+  customerEmail?: string // Added for chatbot flow
 ) => {
   try {
     const response = await fetch(`${backendUrl}/api/appointments`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        customerEmail, // Pass email for find-or-create logic
         domainId,
         serviceId,
         customerId,
@@ -117,6 +120,33 @@ export const onBookNewAppointment = async (
     console.error("Error booking new appointment:", error);
     // Re-throw or return a structured error for the client to handle
     return { status: 500, message: (error as Error).message };
+  }
+};
+
+/**
+ * Allows a logged-in customer to cancel their own appointment.
+ */
+export const onCancelAppointmentForCustomer = async (appointmentId: string, reason?: string) => {
+  try {
+    const token = await getAuthToken();
+    if (!token) throw new Error("Unauthenticated");
+
+    const response = await fetch(`${backendUrl}/api/appointments/${appointmentId}/customer-cancel`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ cancellationReason: reason }),
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.json();
+      throw new Error(errorBody.error || "Failed to cancel appointment");
+    }
+    return { status: 200, message: "Appointment cancelled successfully." };
+  } catch (error: any) {
+    return { status: 500, message: error.message };
   }
 };
 

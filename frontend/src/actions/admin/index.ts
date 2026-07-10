@@ -79,3 +79,24 @@ export const demoteFromAdmin = async (clerkId: string) => {
     return { status: 500, message: error.message };
   }
 };
+
+/**
+ * Deletes a user. This is a server action that calls the backend API.
+ */
+export const deleteUser = async (clerkId: string) => {
+  try {
+    await requireAdmin();
+    const token = await getAuthToken();
+    const response = await fetch(`${backendUrl}/api/admin/users/${clerkId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!response.ok) {
+      const errorBody = await response.json();
+      throw new Error(errorBody.error || "Failed to delete user");
+    }
+    return { status: 200, message: "User deleted successfully" };
+  } catch (error: any) {
+    return { status: 500, message: error.message };
+  }
+};

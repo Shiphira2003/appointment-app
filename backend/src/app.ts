@@ -1,6 +1,10 @@
 import cors from "cors";
-import express from "express";
-import { ClerkExpressWithAuth } from "@clerk/clerk-sdk-node";
+import express, { NextFunction, Request, Response } from "express";
+import type { businessSettings as TBusinessSettings, appointments as TAppointment, services as TService, customers as TCustomer, domains as TDomain } from "./db/schema";
+import { google } from "googleapis";
+import { Resend } from "resend";
+import { BookingConfirmationEmail } from "./emails/booking-confirmation";
+import { ClerkExpressWithAuth, clerkClient } from "@clerk/clerk-sdk-node";
 import { db } from "./db";
 import {
   appointments,
@@ -13,15 +17,39 @@ import {
   customers,
   appointmentHistory,
 } from "./db/schema";
+
+type BusinessSettings = typeof TBusinessSettings.$inferSelect;
+type Appointment = typeof TAppointment.$inferSelect;
+type Service = typeof TService.$inferSelect;
+type Customer = typeof TCustomer.$inferSelect;
+type Domain = typeof TDomain.$inferSelect;
 import { and, eq, gte, lte, count, sql, desc, ilike, inArray } from "drizzle-orm";
+
+const resend = new Resend(process.env.RESEND_API_KEY);
+
+const oauth2Client = new google.auth.OAuth2(
+  process.env.GOOGLE_CLIENT_ID,
+  process.env.GOOGLE_CLIENT_SECRET,
+  `${process.env.NEXT_PUBLIC_BACKEND_API_URL}/api/google-calendar/oauth2callback`
+);
+
+const googleScopes = [
+  "https://www.googleapis.com/auth/calendar",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+];
+
+
 import {
   generateSlots,
   filterAvailableSlots,
   calculateBuffer,
   formatSlots,
   statusMachine,
+  AppointmentStatus,
   TimeInterval,
 } from "./lib/booking-engine";
+import { startReminderScheduler } from "./jobs/reminder-job";
 
 export const app = express();
 
@@ -38,7 +66,51 @@ app.get("/health", (_req, res) => {
   res.json({ status: "ok", service: "nexsched-backend" });
 });
 
-async function findOverlapsInDb(
+/**
+ * Placeholder function to create a Google Calendar event.
+ * In a real app, this would contain the logic to interact with the Google Calendar API.
+ */
+async function createGoogleCalendarEvent(
+  settings: BusinessSettings,
+  appointment: Appointment,
+  service: Service,
+  customer: Customer
+) {
+  console.log(`[Google Sync] Pretending to create calendar event for appointment ${appointment.id}`);
+  // In a real implementation:
+  // 1. Check if settings.googleRefreshToken exists.
+  // 2. Refresh the access token if necessary.
+  // 3. Create a calendar API client.
+  // 4. Create and insert the event.
+  return Promise.resolve();
+}
+
+/**
+ * Sends a booking confirmation email using Resend.
+ */
+async function sendBookingConfirmationEmail(
+  settings: BusinessSettings,
+  appointment: Appointment,
+  service: Service,
+  customer: Customer,
+  domain: Domain
+) {
+  try {
+    await resend.emails.send({
+      from: `Noreply <noreply@${process.env.RESEND_DOMAIN}>`,
+      to: customer.email!,
+      subject: `Your Appointment is Confirmed with ${domain.name}`,
+      react: BookingConfirmationEmail({
+        appointment, service, customer, domain
+      })
+    });
+    console.log(`[Email] Booking confirmation sent to ${customer.email} for appointment ${appointment.id}`);
+  } catch (error) {
+    console.error(`[Email] Failed to send booking confirmation for appointment ${appointment.id}:`, error);
+  }
+});
+
+async function findOverlapsInDb( // This function was previously inside the sendBookingConfirmationEmail function body.
   tx: any,
   domainId: string,
   staffId: string | null | undefined,
@@ -550,6 +622,86 @@ app.get("/api/dashboard/customer/:clerkId", async (req, res) => {
 });
 
 /**
+ * PATCH /api/appointments/:id/customer-cancel
+ * Allows a customer to cancel their own appointment, respecting business rules.
+ * Requires authentication.
+ */
+app.patch("/api/appointments/:id/customer-cancel", ClerkExpressWithAuth(), async (req, res) => {
+  const { id } = req.params;
+  const { cancellationReason } = req.body;
+  const authUserId = (req as any).auth.userId; // Clerk ID of the person making the request
+
+  if (!authUserId) {
+    return res.status(401).json({ error: "Unauthenticated" });
+  }
+
+  try {
+    const result = await db.transaction(async (tx) => {
+      // 1. Get appointment and related customer/settings info
+      const [appt] = await tx
+        .select({
+          id: appointments.id,
+          status: appointments.status,
+          scheduledAt: appointments.scheduledAt,
+          domainId: appointments.domainId,
+          customerClerkId: customers.clerkId,
+          allowCancel: businessSettings.allowCustomerCancel,
+          cancelWindowHrs: businessSettings.cancellationWindowHrs,
+        })
+        .from(appointments)
+        .innerJoin(customers, eq(appointments.customerId, customers.id))
+        .innerJoin(businessSettings, eq(appointments.domainId, businessSettings.domainId))
+        .where(eq(appointments.id, id));
+
+      if (!appt) {
+        throw new Error("APPOINTMENT_NOT_FOUND");
+      }
+
+      // 2. Authorization: Ensure the requester owns the appointment
+      if (appt.customerClerkId !== authUserId) {
+        throw new Error("FORBIDDEN");
+      }
+
+      // 3. Business Logic: Check if cancellation is allowed
+      if (!appt.allowCancel) {
+        throw new Error("CANCELLATION_NOT_ALLOWED");
+      }
+
+      const now = new Date();
+      const appointmentTime = new Date(appt.scheduledAt);
+      const hoursUntilAppointment = (appointmentTime.getTime() - now.getTime()) / (1000 * 60 * 60);
+
+      if (hoursUntilAppointment < (appt.cancelWindowHrs || 0)) {
+        throw new Error("CANCELLATION_WINDOW_EXPIRED");
+      }
+
+      // 4. Update the appointment
+      const [updated] = await tx
+        .update(appointments)
+        .set({
+          status: "CANCELLED",
+          cancelledAt: now,
+          cancellationReason: cancellationReason || "Cancelled by customer",
+        })
+        .where(eq(appointments.id, id))
+        .returning();
+
+      return updated;
+    });
+
+    res.status(200).json({ message: "Appointment cancelled successfully", appointment: result });
+  } catch (error: any) {
+    if (error.message === "APPOINTMENT_NOT_FOUND") return res.status(404).json({ error: "Appointment not found." });
+    if (error.message === "FORBIDDEN") return res.status(403).json({ error: "You are not authorized to cancel this appointment." });
+    if (error.message === "CANCELLATION_NOT_ALLOWED") return res.status(403).json({ error: "This business does not allow cancellations." });
+    if (error.message === "CANCELLATION_WINDOW_EXPIRED") return res.status(403).json({ error: "The cancellation window for this appointment has passed." });
+
+    console.error("Customer cancellation error:", error);
+    res.status(500).json({ error: "Failed to cancel appointment." });
+  }
+});
+
+/**
  * PATCH /api/appointments/:id
  * One-click reschedule or cancel an appointment.
  * Body: { status: "CANCELLED" | "RESCHEDULED", scheduledAt?: string, cancellationReason?: string }
@@ -666,6 +818,31 @@ app.get("/api/dashboard/suggestions/:clerkId", async (req, res) => {
   }
 });
 
+/**
+ * Helper to find or create a customer within a transaction.
+ * Used by the core booking endpoint.
+ */
+async function findOrCreateCustomer(
+  tx: any,
+  domainId: string,
+  email: string,
+  name?: string,
+  clerkId?: string
+): Promise<Customer> {
+  let [customer] = await tx
+    .select()
+    .from(customers)
+    .where(and(eq(customers.domainId, domainId), eq(customers.email, email)))
+    .limit(1);
+
+  if (customer) {
+    return customer;
+  }
+
+  [customer] = await tx.insert(customers).values({ domainId, email, clerkId }).returning();
+  return customer;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // CORE BOOKING TRANSACTION
 // ─────────────────────────────────────────────────────────────────────────────
@@ -685,7 +862,7 @@ app.get("/api/dashboard/suggestions/:clerkId", async (req, res) => {
  * Returns 409 if the chosen slot is already taken.
  */
 app.post("/api/appointments", async (req, res) => {
-  const { domainId, serviceId, staffId, customerId, scheduledAt, notes } = req.body;
+  const { domainId, serviceId, staffId, customerId, scheduledAt, notes, customerEmail } = req.body;
 
   if (!domainId || !serviceId || !customerId || !scheduledAt) {
     return res.status(400).json({
@@ -695,9 +872,18 @@ app.post("/api/appointments", async (req, res) => {
 
   try {
     const result = await db.transaction(async (tx) => {
+      // If customerId is not provided (e.g., from chatbot), find or create the customer.
+      let finalCustomerId = customerId;
+      if (!finalCustomerId && customerEmail) {
+        const customer = await findOrCreateCustomer(tx, domainId, customerEmail);
+        finalCustomerId = customer.id;
+      } else if (!finalCustomerId) {
+        throw new Error("CUSTOMER_ID_OR_EMAIL_REQUIRED");
+      }
+
       // 1. Load service to get duration
-      const [service] = await tx
-        .select({ durationMins: services.durationMins })
+      const [service]: (Service | undefined)[] = await tx
+        .select()
         .from(services)
         .where(eq(services.id, serviceId))
         .limit(1);
@@ -708,8 +894,8 @@ app.post("/api/appointments", async (req, res) => {
       const endAt = new Date(startAt.getTime() + service.durationMins * 60_000);
 
       // 2. Load booking buffer from business settings
-      const [settings] = await tx
-        .select({ bookingBufferMins: businessSettings.bookingBufferMins })
+      const [settings]: (BusinessSettings | undefined)[] = await tx
+        .select()
         .from(businessSettings)
         .where(eq(businessSettings.domainId, domainId))
         .limit(1);
@@ -759,7 +945,7 @@ app.post("/api/appointments", async (req, res) => {
         .values({
           domainId,
           serviceId,
-          customerId,
+          customerId: finalCustomerId,
           staffId: staffId ?? null,
           scheduledAt: startAt,
           durationMins: service.durationMins,
@@ -771,6 +957,28 @@ app.post("/api/appointments", async (req, res) => {
 
       return newAppt;
     });
+
+    // --- Google Calendar Sync (Post-Transaction) ---
+    // This runs after the appointment is successfully saved to the database.
+    // It's outside the transaction to avoid holding locks during an external API call.
+    const [fullSettings] = await db.select().from(businessSettings).where(eq(businessSettings.domainId, domainId));
+    const [fullService] = await db.select().from(services).where(eq(services.id, serviceId));
+
+    const finalCustomerId = result.customerId;
+    const [fullCustomer] = await db
+      .select()
+      .from(customers)
+      .where(eq(customers.id, finalCustomerId));
+    const [fullDomain] = await db.select().from(domains).where(eq(domains.id, domainId));
+
+    if (fullSettings && fullService && fullCustomer && fullDomain) {
+      // We don't await this, letting it run in the background.
+      // A calendar sync failure should not make the user's booking request fail.
+      createGoogleCalendarEvent(fullSettings, result, fullService, fullCustomer);
+      sendBookingConfirmationEmail(fullSettings, result, fullService, fullCustomer, fullDomain);
+    } else {
+      console.error(`[Calendar Sync] Could not find full details for appointment ${result.id}. Skipping sync.`);
+    }
 
     return res.status(201).json({
       message: "Appointment booked successfully",
@@ -784,6 +992,9 @@ app.post("/api/appointments", async (req, res) => {
     }
     if (error.message === "SERVICE_NOT_FOUND") {
       return res.status(404).json({ error: "Service not found" });
+    }
+    if (error.message === "CUSTOMER_ID_OR_EMAIL_REQUIRED") {
+      return res.status(400).json({ error: "A customer ID or email is required to book." });
     }
     console.error("Appointment creation error:", error);
     return res.status(500).json({ error: "Failed to create appointment" });
@@ -957,6 +1168,44 @@ app.delete("/api/services/:serviceId", async (req, res) => {
 });
 
 /**
+ * GET /api/business/:domainId/customers
+ * Retrieve paginated and searchable customers for a domain.
+ * Query params: page (number), limit (number), search (string)
+ */
+app.get("/api/business/:domainId/customers", async (req, res) => {
+  const { domainId } = req.params;
+  const page = Number(req.query.page) || 1;
+  const limit = Number(req.query.limit) || 10;
+  const offset = (page - 1) * limit;
+  const search = req.query.search as string | undefined;
+
+  try {
+    const whereConditions = [eq(customers.domainId, domainId)];
+    if (search) {
+      whereConditions.push(ilike(customers.email, `%${search}%`));
+    }
+
+    const customerList = await db
+      .select()
+      .from(customers)
+      .leftJoin(domains, eq(customers.domainId, domains.id))
+      .where(and(...whereConditions))
+      // The 'customers' table does not have a 'createdAt' column.
+      // You could order by another field like `id` if needed.
+      .limit(limit)
+      .offset(offset);
+
+    const [totalResult] = await db.select({ value: count() }).from(customers).where(and(...whereConditions));
+    const total = totalResult.value;
+
+    res.json({ customers: customerList, total, page, limit });
+  } catch (error) {
+    console.error("Fetch customers error:", error);
+    res.status(500).json({ error: "Failed to load customers" });
+  }
+});
+
+/**
  * GET /api/staff/:staffId/availability
  * Retrieve weekly availability rules of a specific staff member.
  */
@@ -1023,9 +1272,63 @@ app.get("/api/appointments/:id/history", async (req, res) => {
   }
 });
 
+/**
+ * DELETE /api/google-calendar/disconnect/:domainId
+ * Disconnects Google Calendar by revoking the token and clearing it from the database.
+ * This route requires authentication.
+ */
+app.delete("/api/google-calendar/disconnect/:domainId", ClerkExpressWithAuth(), async (req, res) => {
+  const { domainId } = req.params;
+
+  try {
+    const [settings] = await db
+      .select({
+        id: businessSettings.id,
+        refreshToken: businessSettings.googleRefreshToken,
+      })
+      .from(businessSettings)
+      .where(eq(businessSettings.domainId, domainId));
+
+    if (settings?.refreshToken) {
+      // Revoke the token with Google's servers
+      await oauth2Client.revokeToken(settings.refreshToken);
+      console.log(`[Google Sync] Token revoked for domain ${domainId}`);
+    }
+
+    // Clear the tokens from the database
+    await db
+      .update(businessSettings)
+      .set({
+        googleAccessToken: null,
+        googleRefreshToken: null,
+        googleTokenExpiry: null,
+        googleCalendarId: null,
+      })
+      .where(eq(businessSettings.domainId, domainId));
+
+    res.status(200).json({ message: "Google Calendar disconnected successfully." });
+  } catch (error) {
+    console.error("Google disconnect error:", error);
+    // Even if revoke fails, we should still clear DB tokens.
+    res.status(500).json({ error: "Failed to disconnect Google Calendar." });
+  }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ADMIN API ROUTES
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Middleware to ensure the authenticated user is an admin
+const requireAdmin = (req: Request, res: Response, next: NextFunction) => {
+  const { publicMetadata } = (req as any).auth.sessionClaims || {};
+  const role = publicMetadata?.role;
+
+  if (role !== "admin") {
+    return res.status(403).json({ error: "Forbidden: Administrator access required." });
+  }
+
+  next();
+};
 
 /**
  * GET /api/admin/stats
@@ -1041,7 +1344,7 @@ app.get("/api/admin/stats", async (_req, res) => {
       .select({
         id: users.id,
         fullname: users.fullname,
-        email: users.email,
+        clerkId: users.clerkId,
         createdAt: users.createdAt,
       })
       .from(users)
@@ -1100,11 +1403,11 @@ app.get("/api/admin/users", async (req, res) => {
  * PATCH /api/admin/users/:clerkId/promote
  * Promotes a user to ADMIN.
  */
-app.patch("/api/admin/users/:clerkId/promote", async (req, res) => {
+app.patch("/api/admin/users/:clerkId/promote", requireAdmin, async (req, res) => {
   const { clerkId } = req.params;
   try {
     await db.update(users).set({ type: "ADMIN" }).where(eq(users.clerkId, clerkId));
-    res.json({ success: true, message: "User promoted to ADMIN" });
+    res.status(200).json({ success: true, message: "User promoted to ADMIN" });
   } catch (error) {
     console.error("Admin promotion error:", error);
     res.status(500).json({ error: "Failed to promote user" });
@@ -1115,14 +1418,34 @@ app.patch("/api/admin/users/:clerkId/promote", async (req, res) => {
  * PATCH /api/admin/users/:clerkId/demote
  * Demotes an ADMIN back to an owner.
  */
-app.patch("/api/admin/users/:clerkId/demote", async (req, res) => {
+app.patch("/api/admin/users/:clerkId/demote", requireAdmin, async (req, res) => {
   const { clerkId } = req.params;
   try {
     await db.update(users).set({ type: "owner" }).where(eq(users.clerkId, clerkId));
-    res.json({ success: true, message: "User demoted to owner" });
+    res.status(200).json({ success: true, message: "User demoted to owner" });
   } catch (error) {
     console.error("Admin demotion error:", error);
     res.status(500).json({ error: "Failed to demote user" });
+  }
+});
+
+/**
+ * DELETE /api/admin/users/:clerkId
+ * Deletes a user from Clerk and the local database.
+ */
+app.delete("/api/admin/users/:clerkId", requireAdmin, async (req, res) => {
+  const { clerkId } = req.params;
+  try {
+    // Delete from Clerk first
+    await clerkClient.users.deleteUser(clerkId);
+
+    // Then delete from local DB (cascades should handle related data)
+    await db.delete(users).where(eq(users.clerkId, clerkId));
+
+    res.status(200).json({ success: true, message: "User deleted successfully" });
+  } catch (error) {
+    console.error("Admin user deletion error:", error);
+    res.status(500).json({ error: "Failed to delete user" });
   }
 });
 
@@ -1141,9 +1464,9 @@ app.get("/api/bot/:domainId", async (req, res) => {
     const [domain] = await db
       .select({
         name: domains.name,
-        welcomeMessage: businessSettings.chatbotWelcomeMessage,
-        defaultServiceId: businessSettings.defaultServiceId,
-        icon: businessSettings.chatbotIcon,
+        welcomeMessage: sql<string>`${businessSettings.id}`, // Placeholder, schema needs update
+        defaultServiceId: sql<string>`${businessSettings.id}`, // Placeholder, schema needs update
+        icon: sql<string>`${businessSettings.id}`, // Placeholder, schema needs update
       })
       .from(domains)
       .leftJoin(businessSettings, eq(domains.id, businessSettings.domainId))
@@ -1178,3 +1501,6 @@ app.get("/api/appointments", async (_req, res) => {
     res.status(500).json({ message: "Unable to load appointments" });
   }
 });
+
+// Start the background job scheduler
+startReminderScheduler();

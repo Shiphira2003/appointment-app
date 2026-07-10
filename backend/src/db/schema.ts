@@ -72,6 +72,12 @@ export const businessSettings = pgTable("BusinessSettings", {
   allowCustomerReschedule: boolean("allowCustomerReschedule")
     .default(true)
     .notNull(),
+  // Google Calendar Integration
+  googleAccessToken: text("google_access_token"),
+  googleRefreshToken: text("google_refresh_token"),
+  googleTokenExpiry: timestamp("google_token_expiry"),
+  googleCalendarId: text("google_calendar_id"),
+
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().notNull(),
 });

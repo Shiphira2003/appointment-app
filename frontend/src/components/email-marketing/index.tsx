@@ -1,7 +1,7 @@
 "use client";
-import {
+eimport {
   useEmailMarketingActions,
-  useEmailMarketingForms,
+    useEmailMarketingForms,
 } from "@/hooks/email-marketing/use-marketing";
 import React, { useMemo, useState } from "react";
 import { CustomerTable } from "./customer-table";
@@ -18,30 +18,23 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PosterGenerator } from "../marketing/PosterGenerator";
 
 type Props = {
-  domains: {
-    customer: {
-      Domain: {
-        name: string;
-      } | null;
+  customersData: {
+    customers: {
       id: string;
-      email: string | null;
+      email: string;
+      domainName: string;
     }[];
-    id: string;
-    name: string;
-  }[];
-  campaign: {
+    total: number;
+  };
+  campaigns: {
     name: string;
     id: string;
     customers: string[];
     createdAt: Date;
   }[];
-  subscription: {
-    plan: "STANDARD" | "PRO" | "ULTIMATE";
-    credits: number;
-  } | null;
 };
 
-const EmailMarketing = ({ campaign, domains, subscription }: Props) => {
+const EmailMarketing = ({ campaigns, customersData }: Props) => {
   const { forms } = useEmailMarketingForms();
   const { state, actions } = useEmailMarketingActions();
   const [sendingCampaignId, setSendingCampaignId] = useState<string | null>(null);
@@ -59,15 +52,10 @@ const EmailMarketing = ({ campaign, domains, subscription }: Props) => {
     }
   };
 
-  const currentDomain = useMemo(() => {
-    if (!domains || domains.length === 0) return null;
-    return domains[0]; // Assuming the data is for a single domain context
-  }, [domains]);
-
   return (
     <div className="w-full flex-1 h-0 grid grid-cols-1 lg:grid-cols-2 gap-10">
       <CustomerTable
-        domains={domains}
+        customersData={customersData}
         onId={actions.setAnswersId}
         onSelect={actions.onToggleEmailSelection}
         onSelectAll={actions.onSelectAllEmails}
@@ -95,15 +83,10 @@ const EmailMarketing = ({ campaign, domains, subscription }: Props) => {
                 loading={forms.campaign.loading}
                 onCreateCampaign={forms.campaign.onSubmit}
               />
-              <Card className="p-2">
-                <CardDescription className="font-bold">
-                  {subscription?.credits} credits
-                </CardDescription>
-              </Card>
             </div>
             <div className="flex flex-col items-end mt-5 gap-3">
-              {campaign &&
-                campaign.map((camp, i) => (
+              {campaigns &&
+                campaigns.map((camp, i) => (
                   <Card
                     key={camp.id}
                     className={cn(
@@ -144,7 +127,7 @@ const EmailMarketing = ({ campaign, domains, subscription }: Props) => {
                               className="rounded-lg gap-2"
                               onClick={() =>
                                 handleBulkEmail(
-                                  campaign[i].customers.map((c) => c),
+                                  campaigns[i].customers.map((c) => c),
                                   camp.id
                                 )
                               }
@@ -166,77 +149,15 @@ const EmailMarketing = ({ campaign, domains, subscription }: Props) => {
           </div>
         </TabsContent>
         <TabsContent value="tools">
-          {currentDomain && (
+          {/* {currentDomain && (
             <PosterGenerator
               domainId={currentDomain.id}
               domainName={currentDomain.name}
             />
-          )}
+          )} */}
         </TabsContent>
       </Tabs>
     </div>
-  );
-};
-
-export default EmailMarketing;
-                      </div >
-  <div className="flex gap-2">
-    <PersonIcon />
-    <CardDescription>
-      {camp.customers.length} customers added
-    </CardDescription>
-  </div>
-                    </div >
-  <div className="flex w-full justify-between items-center">
-    <CardTitle className="text-xl">{camp.name}</CardTitle>
-    <div className="flex gap-3">
-      <Modal
-        title="Edit Email"
-        description="This email will be sent to campaign members"
-        trigger={
-          <Button
-            variant="outline"
-            className="rounded-lg gap-2"
-          >
-            <Pencil size={16} />
-            Edit Email
-          </Button>
-        }
-      >
-        <EditEmail
-          register={registerEmail}
-          errors={emailErrors}
-          setDefault={setValue}
-          id={camp.id}
-          onCreate={onCreateEmailTemplate}
-        />
-      </Modal>
-      <Button
-        disabled={sendingCampaignId === camp.id}
-        className="rounded-lg gap-2"
-        onClick={() =>
-          handleBulkEmail(
-            campaign[i].customers.map((c) => c),
-            camp.id
-          )
-        }
-      >
-        {sendingCampaignId === camp.id ? (
-          <Loader loading={true} />
-        ) : (
-          <SendIcon size={16} />
-        )}
-        {sendingCampaignId === camp.id ? "Sending..." : "Send"}
-      </Button>
-    </div>
-  </div>
-                  </CardContent >
-                </Loader >
-              </Card >
-            ))}
-        </div >
-      </div >
-    </div >
   );
 };
 

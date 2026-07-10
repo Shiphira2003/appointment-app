@@ -1,5 +1,5 @@
 "use client";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { DataTable } from "../table";
 import { EMAIL_MARKETING_HEADER } from "@/constants/menu";
 import { TableCell, TableHead, TableRow } from "../ui/table";
@@ -8,29 +8,28 @@ import Answers from "./answers";
 import { Checkbox } from "../ui/checkbox";
 import { Input } from "../ui/input";
 import { Card } from "../ui/card";
-import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
+import { useSearchParams, useRouter } from "next/navigation";
+import { Pagination } from "../core/Pagination";
 
 type CustomerTableProps = {
-  domains: {
-    customer: {
-      Domain: {
-        name: string;
-      } | null;
+  customersData: {
+    customers: {
       id: string;
-      email: string | null;
+      email: string;
+      domainName: string;
     }[];
-  }[];
+    total: number;
+  };
   onSelect(email: string): void;
   onSelectAll(emails: string[]): void;
   select: string[];
   onId(id: string): void;
   id?: string;
-  isLoading?: boolean;
 };
 
 export const CustomerTable = ({
-  domains,
+  customersData,
   onSelect,
   onSelectAll,
   select,
@@ -38,36 +37,39 @@ export const CustomerTable = ({
   id,
   isLoading,
 }: CustomerTableProps) => {
-  const [searchTerm, setSearchTerm] = useState("");
-  const [currentPage, setCurrentPage] = useState(1);
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const page = Number(searchParams.get("page") || 1);
+  const searchTerm = searchParams.get("search") || "";
+
+  const [inputValue, setInputValue] = useState(searchTerm);
+  const [debouncedSearchTerm, setDebouncedSearchTerm] = useState(searchTerm);
+
   const ITEMS_PER_PAGE = 10;
 
-  const filteredCustomers = useMemo(() => {
-    const allCustomers = domains.flatMap((domain) => domain.customer);
-    if (!searchTerm) {
-      return allCustomers;
-    }
-    return allCustomers.filter((c) =>
-      c.email?.toLowerCase().includes(searchTerm.toLowerCase())
-    );
-  }, [domains, searchTerm]);
+  // Debounce search input
+  useEffect(() => {
+    const handler = setTimeout(() => {
+      if (inputValue !== debouncedSearchTerm) {
+        setDebouncedSearchTerm(inputValue);
+        const params = new URLSearchParams(window.location.search);
+        if (inputValue) {
+          params.set("search", inputValue);
+        } else {
+          params.delete("search");
+        }
+        params.set("page", "1");
+        router.replace(`?${params.toString()}`);
+      }
+    }, 500);
 
-  const paginatedCustomers = useMemo(() => {
-    const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
-    const endIndex = startIndex + ITEMS_PER_PAGE;
-    return filteredCustomers.slice(startIndex, endIndex);
-  }, [filteredCustomers, currentPage]);
+    return () => clearTimeout(handler);
+  }, [inputValue, debouncedSearchTerm, router]);
 
-  const allEmails = useMemo(() => {
-    return filteredCustomers
-      .map((c) => c.email)
-      .filter((email): email is string => email !== null);
-  }, [filteredCustomers]);
+  const { customers, total } = customersData;
+  const allEmails = customers.map((c) => c.email).filter(Boolean);
 
-  const allSelected = useMemo(() => {
-    if (allEmails.length === 0) return false;
-    return allEmails.length > 0 && allEmails.every((email) => select.includes(email));
-  }, [allEmails, select]);
+  const allSelected = allEmails.length > 0 && allEmails.every((email) => select.includes(email));
 
   const handleSelectAll = (checked: boolean) => {
     if (checked) {
@@ -77,14 +79,14 @@ export const CustomerTable = ({
     }
   };
 
-  const totalPages = Math.ceil(filteredCustomers.length / ITEMS_PER_PAGE);
+  const totalPages = Math.ceil(total / ITEMS_PER_PAGE);
 
   return (
     <div className="flex flex-col gap-4">
       <Input
         placeholder="Search customers by email..."
-        value={searchTerm}
-        onChange={(e) => setSearchTerm(e.target.value)}
+        value={inputValue}
+        onChange={(e) => setInputValue(e.target.value)}
       />
       <DataTable
         headers={[
@@ -115,7 +117,7 @@ export const CustomerTable = ({
               </TableCell>
             </TableRow>
           ))
-          : paginatedCustomers.map((c) => (
+          : customers.map((c) => (
             <TableRow key={c.id}>
               <TableCell>
                 <Checkbox
@@ -141,30 +143,16 @@ export const CustomerTable = ({
                   <Answers id={id} />
                 </SideSheet>
               </TableCell>
-              <TableCell className="text-right">{c.Domain?.name}</TableCell>
+              <TableCell className="text-right">{c.domainName}</TableCell>
             </TableRow>
           ))}
       </DataTable>
       {totalPages > 1 && (
-        <div className="flex items-center justify-between">
-          <Button
-            variant="outline"
-            onClick={() => setCurrentPage((prev) => Math.max(prev - 1, 1))}
-            disabled={currentPage === 1}
-          >
-            Previous
-          </Button>
-          <span className="text-sm text-slate-600">
-            Page {currentPage} of {totalPages}
-          </span>
-          <Button
-            variant="outline"
-            onClick={() => setCurrentPage((prev) => Math.min(prev + 1, totalPages))}
-            disabled={currentPage === totalPages}
-          >
-            Next
-          </Button>
-        </div>
+        <Pagination
+          currentPage={page}
+          totalPages={totalPages}
+          search={debouncedSearchTerm}
+        />
       )}
     </div>
   );

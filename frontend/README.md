@@ -18,7 +18,6 @@ This application is a pure client for the `backend` Express API. It does not con
 - Clerk authentication
 - TanStack Query (React Query) for client-side data fetching and state management
 - Tailwind CSS
-- Stripe
 
 ## Setup
 
@@ -34,7 +33,6 @@ pnpm install
 NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=""
 CLERK_SECRET_KEY=""
 NEXT_PUBLIC_BACKEND_API_URL="http://localhost:5050"
-STRIPE_SECRET=""
 ```
 
 3. Run the app.

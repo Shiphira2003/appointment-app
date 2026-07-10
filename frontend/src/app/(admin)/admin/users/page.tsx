@@ -22,12 +22,6 @@ import { ImpersonateButton } from "@/components/admin-sidebar/impersonate-button
 import { Pagination } from "@/components/core/Pagination";
 import { Skeleton } from "@/components/ui/skeleton";
 
-const planColors: Record<string, string> = {
-  STANDARD: "bg-slate-100 text-slate-700",
-  PRO: "bg-blue-100 text-blue-700",
-  ULTIMATE: "bg-orange-100 text-orange-700",
-};
-
 export default function AdminUsersPage() {
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -94,7 +88,6 @@ export default function AdminUsersPage() {
                   <TableHead>Name</TableHead>
                   <TableHead>Clerk ID</TableHead>
                   <TableHead>Role</TableHead>
-                  <TableHead>Plan</TableHead>
                   <TableHead>Credits</TableHead>
                   <TableHead>Domains</TableHead>
                   <TableHead>Joined</TableHead>
@@ -105,7 +98,7 @@ export default function AdminUsersPage() {
                 {isPending &&
                   Array.from({ length: 10 }).map((_, i) => (
                     <TableRow key={i}>
-                      <TableCell colSpan={8}>
+                      <TableCell colSpan={7}>
                         <Skeleton className="h-8 w-full" />
                       </TableCell>
                     </TableRow>
@@ -129,14 +122,8 @@ export default function AdminUsersPage() {
                           {user.type}
                         </Badge>
                       </TableCell>
-                      <TableCell>
-                        {/* Subscription info not available in new API, can be added later */}
-                        <span className={`text-xs font-semibold px-2 py-1 rounded-full ${planColors.STANDARD}`}>
-                          STANDARD
-                        </span>
-                      </TableCell>
-                      <TableCell>0</TableCell>
-                      <TableCell>0</TableCell>
+                      <TableCell>{user.credits ?? 0}</TableCell>
+                      <TableCell>{user.domainCount ?? 0}</TableCell>
                       <TableCell className="text-slate-500 text-sm">
                         {new Date(user.createdAt).toLocaleDateString()}
                       </TableCell>
@@ -153,7 +140,7 @@ export default function AdminUsersPage() {
                   ))}
                 {!isPending && data?.users.length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={8} className="h-24 text-center">
+                    <TableCell colSpan={7} className="h-24 text-center">
                       <EmptyState
                         icon={<Search />}
                         title="No users found"

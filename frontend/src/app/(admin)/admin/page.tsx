@@ -18,12 +18,6 @@ import {
 } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 
-const planColors: Record<string, string> = {
-  STANDARD: "bg-slate-100 text-slate-700",
-  PRO: "bg-blue-100 text-blue-700",
-  ULTIMATE: "bg-orange-100 text-orange-700",
-};
-
 export default async function AdminOverviewPage() {
   const [stats, usersData] = await Promise.all([
     getAdminStats(),
@@ -127,7 +121,6 @@ export default async function AdminOverviewPage() {
                 <TableRow className="bg-slate-50">
                   <TableHead>Name</TableHead>
                   <TableHead>Type</TableHead>
-                  <TableHead>Plan</TableHead>
                   <TableHead>Domains</TableHead>
                   <TableHead>Joined</TableHead>
                 </TableRow>
@@ -148,13 +141,6 @@ export default async function AdminOverviewPage() {
                         }
                       >
                         {user.type}
-                      </Badge>
-                    </TableCell>
-                    <TableCell>
-                      <span
-                        className={`text-xs font-semibold px-2 py-1 rounded-full ${planColors[user.subscription?.plan ?? "STANDARD"] ?? planColors.STANDARD}`}
-                      >
-                        {user.subscription?.plan ?? "STANDARD"}
                       </span>
                     </TableCell>
                     <TableCell>{user._count.domains}</TableCell>
